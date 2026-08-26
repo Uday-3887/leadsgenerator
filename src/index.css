@@ -1,1 +1,161 @@
 @import "tailwindcss";
+
+@theme {
+  --color-bg: #0a101d;
+  --color-panel: #101a2e;
+  --color-panel2: #152238;
+  --color-raise: #1b2a47;
+  --color-line: #223154;
+  --color-linesoft: #1a2743;
+  --color-ink: #e9effa;
+  --color-muted: #8da2c6;
+  --color-faint: #64789e;
+  --color-amber: #ffb224;
+  --color-amberdeep: #d18a0a;
+  --color-green: #3dd68c;
+  --color-red: #ff6b6b;
+  --color-cyan: #4cc9f0;
+  --color-blue: #5b9bff;
+  --color-violet: #a78bfa;
+  --font-display: "Space Grotesk", ui-sans-serif, sans-serif;
+  --font-body: "Manrope", ui-sans-serif, sans-serif;
+}
+
+html {
+  color-scheme: dark;
+}
+
+body {
+  background: var(--color-bg);
+  color: var(--color-ink);
+  font-family: var(--font-body);
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+
+/* layered ambient background: blueprint grid + two soft signal glows */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(rgba(141, 162, 198, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(141, 162, 198, 0.045) 1px, transparent 1px);
+  background-size: 38px 38px;
+  mask-image: radial-gradient(ellipse 90% 70% at 35% 0%, black 25%, transparent 80%);
+}
+body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(640px 320px at 88% -6%, rgba(255, 178, 36, 0.075), transparent 62%),
+    radial-gradient(720px 420px at -8% 108%, rgba(76, 201, 240, 0.055), transparent 62%);
+}
+#root {
+  position: relative;
+  z-index: 1;
+}
+
+::selection {
+  background: rgba(255, 178, 36, 0.32);
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #223154 transparent;
+}
+*::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+*::-webkit-scrollbar-thumb {
+  background: #223154;
+  border-radius: 8px;
+  border: 2px solid var(--color-bg);
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+@keyframes rise {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes slidein {
+  from { opacity: 0; transform: translateX(26px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+@keyframes drawerin {
+  from { transform: translateX(100%); }
+  to { transform: translateX(0); }
+}
+@keyframes pop {
+  0% { transform: scale(0.92); opacity: 0; }
+  100% { transform: scale(1); opacity: 1; }
+}
+@keyframes toastin {
+  from { opacity: 0; transform: translateY(14px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes blink {
+  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 rgba(61, 214, 140, 0.5); }
+  50% { opacity: 0.55; box-shadow: 0 0 0 5px rgba(61, 214, 140, 0); }
+}
+@keyframes stripes {
+  from { background-position: 0 0; }
+  to { background-position: 22px 0; }
+}
+@keyframes rowflash {
+  0% { background: rgba(255, 178, 36, 0.16); }
+  100% { background: transparent; }
+}
+@keyframes dashdraw {
+  from { stroke-dashoffset: 320; }
+  to { stroke-dashoffset: 0; }
+}
+
+.anim-rise { animation: rise 0.4s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.anim-slidein { animation: slidein 0.35s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.anim-drawer { animation: drawerin 0.32s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.anim-pop { animation: pop 0.22s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.anim-toast { animation: toastin 0.28s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.row-new { animation: rowflash 2.4s ease-out both; }
+.dot-live { animation: blink 1.6s ease-in-out infinite; }
+
+.progress-stripes {
+  background-image: linear-gradient(
+    45deg,
+    rgba(255, 255, 255, 0.16) 25%,
+    transparent 25%,
+    transparent 50%,
+    rgba(255, 255, 255, 0.16) 50%,
+    rgba(255, 255, 255, 0.16) 75%,
+    transparent 75%
+  );
+  background-size: 22px 22px;
+  animation: stripes 0.9s linear infinite;
+}
+
+.focusable:focus-visible {
+  outline: 2px solid rgba(255, 178, 36, 0.7);
+  outline-offset: 2px;
+}
+
+input[type="range"] {
+  accent-color: var(--color-amber);
+}
+input[type="checkbox"] {
+  accent-color: var(--color-amber);
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
