@@ -1,75 +1,66 @@
 import * as XLSX from 'xlsx';
-import type { AppState, Lead } from './types';
-import { downloadText, leadsToCSV, safePct, stamp } from './engine';
+import type { Lead } from './types';
+import { downloadText, escCSV, fmtDateTime, hasSocial, normalizeEmail, normalizePhone, normalizeUrl, safePct, stamp } from './engine';
+import type { AppState } from './store';
+
+const HEADERS = [
+  'Business Name', 'Category', 'Phone', 'Email', 'Website', 'Address', 'City', 'State',
+  'Rating', 'Reviews', 'Facebook', 'Instagram', 'LinkedIn', 'Other Social',
+  'Lead Score', 'Verification', 'Enrichment', 'Source', 'Source URL', 'Google Maps URL', 'Created',
+];
+
+const row = (l: Lead): (string | number | null)[] => [
+  l.business_name, l.category, l.phone, l.email, l.website, l.address, l.city, l.state,
+  l.rating, l.review_count, l.facebook_url, l.instagram_url, l.linkedin_url, l.other_social_urls,
+  l.lead_score, l.verification_status, l.enrichment_status, l.source_name, l.source_url, l.google_maps_url,
+  fmtDateTime(l.created_at),
+];
 
 export const exportCSV = (leads: Lead[], base: string): string => {
-  const file = `${base}_${stamp()}.csv`;
-  downloadText(file, leadsToCSV(leads));
-  return file;
+  const filename = `${base}_${stamp()}.csv`;
+  const body = [HEADERS.map(escCSV).join(','), ...leads.map((l) => row(l).map(escCSV).join(','))].join('\n');
+  downloadText(filename, body);
+  return filename;
 };
 
-export const exportWorkbook = (state: AppState): string => {
+const sheet = (wb: XLSX.WorkBook, name: string, leads: Lead[]) => {
+  const aoa = [HEADERS, ...leads.map(row)];
+  const ws = XLSX.utils.aoa_to_sheet(aoa);
+  ws['!cols'] = HEADERS.map((h, i) => ({ wch: Math.max(10, Math.min(34, ...aoa.map((r) => String(r[i] ?? '').length + 2))) }));
+  ws['!autofilter'] = { ref: `A1:${String.fromCharCode(65 + HEADERS.length - 1)}${aoa.length}` };
+  XLSX.utils.book_append_sheet(wb, ws, name);
+};
+
+export const exportWorkbook = (st: AppState): string => {
   const wb = XLSX.utils.book_new();
-  const toSheet = (leads: Lead[], name: string) => {
-    const aoa: (string | number | null)[][] = [
-      ['Business Name', 'Category', 'Phone', 'Email', 'Website', 'City', 'State', 'Rating', 'Reviews', 'Score', 'Quality', 'Verification', 'CRM Status', 'Assigned', 'DNC', 'Messages', 'Last Contact', 'Created'],
-      ...leads.map((l) => [
-        l.business_name, l.category, l.phone, l.email, l.website, l.city, l.state, l.rating, l.review_count,
-        l.lead_score, l.lead_quality, l.verification_status, l.crm_status,
-        state.users.find((u) => u.id === l.assigned_to)?.name ?? '', l.do_not_contact ? 'YES' : '',
-        l.messages_sent_count,
-        l.last_contacted_at ? new Date(l.last_contacted_at).toLocaleDateString('en-IN') : '',
-        new Date(l.created_at).toLocaleDateString('en-IN'),
-      ]),
-    ];
-    const ws = XLSX.utils.aoa_to_sheet(aoa);
-    ws['!cols'] = aoa[0].map((_, i) => ({ wch: Math.min(34, Math.max(10, ...aoa.map((r) => String(r[i] ?? '').length + 2))) }));
-    ws['!autofilter'] = { ref: `A1:R${aoa.length}` };
-    XLSX.utils.book_append_sheet(wb, ws, name);
-  };
+  sheet(wb, 'All Leads', st.leads);
+  sheet(wb, 'Verified Leads', st.leads.filter((l) => l.verification_status === 'Verified'));
+  sheet(wb, 'With Emails', st.leads.filter((l) => normalizeEmail(l.email)));
+  sheet(wb, 'With Phones', st.leads.filter((l) => normalizePhone(l.phone)));
+  sheet(wb, 'With Websites', st.leads.filter((l) => normalizeUrl(l.website)));
+  sheet(wb, 'Social Profiles', st.leads.filter(hasSocial));
 
-  toSheet(state.leads, 'All Leads');
-  toSheet(state.leads.filter((l) => l.lead_score >= 75), 'Qualified Leads');
-  toSheet(state.leads.filter((l) => ['Interested', 'Meeting Scheduled'].includes(l.crm_status)), 'Interested Leads');
-
-  const campAoa: (string | number)[][] = [
-    ['Campaign', 'Status', 'Channel', 'Category', 'Location', 'Min Score', 'Daily Limit', 'Sent', 'Failed', 'Replies', 'Interested', 'Response %', 'Interest %'],
-    ...state.campaigns.map((c) => [c.name, c.status, c.channel, c.category, c.location, c.min_score, c.daily_limit, c.sent, c.failed, c.replies, c.interested, safePct(c.replies, c.sent), safePct(c.interested, c.replies)]),
-  ];
-  const wsC = XLSX.utils.aoa_to_sheet(campAoa);
-  wsC['!cols'] = campAoa[0].map((_, i) => ({ wch: Math.max(12, ...campAoa.map((r) => String(r[i] ?? '').length + 2)) }));
-  XLSX.utils.book_append_sheet(wb, wsC, 'Campaign Results');
-
-  const fuAoa: (string | number | null)[][] = [
-    ['Lead', 'Stage', 'Channel', 'Due', 'Status', 'Note'],
-    ...state.followups.map((f) => [
-      state.leads.find((l) => l.id === f.lead_id)?.business_name ?? f.lead_id, f.stage, f.channel,
-      new Date(f.due_at).toLocaleString('en-IN'), f.status, f.note,
-    ]),
-  ];
-  const wsF = XLSX.utils.aoa_to_sheet(fuAoa);
-  wsF['!cols'] = fuAoa[0].map((_, i) => ({ wch: Math.max(14, ...fuAoa.map((r) => String(r[i] ?? '').length + 2)) }));
-  XLSX.utils.book_append_sheet(wb, wsF, 'Follow-ups');
-
-  const sumAoa: (string | number)[][] = [
+  const sum: (string | number)[][] = [
     ['Metric', 'Value'],
-    ['Total Leads', state.leads.length],
-    ['Hot Leads (90+)', state.leads.filter((l) => l.lead_score >= 90).length],
-    ['Qualified (75+)', state.leads.filter((l) => l.lead_score >= 75).length],
-    ['Messages Sent', state.messages.length],
-    ['Replies Received', state.replies.length],
-    ['Reply Rate %', safePct(state.replies.length, state.messages.length)],
-    ['Interested + Meetings', state.leads.filter((l) => ['Interested', 'Meeting Scheduled'].includes(l.crm_status)).length],
-    ['Won Deals', state.leads.filter((l) => l.crm_status === 'Won').length],
-    ['Lost', state.leads.filter((l) => l.crm_status === 'Lost').length],
-    ['Do-Not-Contact', state.leads.filter((l) => l.do_not_contact).length],
-    ['Pending Follow-ups', state.followups.filter((f) => f.status === 'Pending').length],
+    ['Total Leads', st.leads.length],
+    ['Verified', st.leads.filter((l) => l.verification_status === 'Verified').length],
+    ['With Email', st.leads.filter((l) => normalizeEmail(l.email)).length],
+    ['With Phone', st.leads.filter((l) => normalizePhone(l.phone)).length],
+    ['With Website', st.leads.filter((l) => normalizeUrl(l.website)).length],
+    ['With Social Profile', st.leads.filter(hasSocial).length],
+    ['Excellent (90+)', st.leads.filter((l) => l.lead_score >= 90).length],
+    ['Good (75-89)', st.leads.filter((l) => l.lead_score >= 75 && l.lead_score < 90).length],
+    ['Medium (55-74)', st.leads.filter((l) => l.lead_score >= 55 && l.lead_score < 75).length],
+    ['Incomplete (<55)', st.leads.filter((l) => l.lead_score < 55).length],
+    ['Jobs Completed', st.jobs.filter((j) => j.status === 'Completed').length],
+    ['Retry Queue Open', st.retry.filter((r) => r.status === 'Waiting').length],
+    ['Verified Rate %', safePct(st.leads.filter((l) => l.verification_status === 'Verified').length, st.leads.length)],
   ];
-  const wsS = XLSX.utils.aoa_to_sheet(sumAoa);
-  wsS['!cols'] = [{ wch: 28 }, { wch: 12 }];
+  const wsS = XLSX.utils.aoa_to_sheet(sum);
+  wsS['!cols'] = [{ wch: 26 }, { wch: 12 }];
   XLSX.utils.book_append_sheet(wb, wsS, 'Summary');
 
-  const file = `business_automation_report_${stamp()}.xlsx`;
-  XLSX.writeFile(wb, file);
-  return file;
+  const filename = `lead_harvest_${stamp()}.xlsx`;
+  XLSX.writeFile(wb, filename);
+  return filename;
 };

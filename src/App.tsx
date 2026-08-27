@@ -1,199 +1,157 @@
 import { useEffect, useState } from 'react';
 import {
-  BarChart3, Bell, Clock, Columns, Database, FileDown, Inbox as InboxIcon, LayoutDashboard,
-  Megaphone, Radar, ScrollText, Settings as SettingsIcon, Zap, CheckCheck,
+  Briefcase, Database, FileDown, LayoutDashboard, ListChecks, Map, Radar, ScrollText, Settings as SettingsIcon,
 } from 'lucide-react';
 import { StoreProvider, useStore } from './lib/store';
-import { Avatar, Chip } from './components/ui';
-import { timeAgo } from './lib/engine';
+import { Chip, Progress } from './components/ui';
 import type { Toast } from './lib/types';
 import Dashboard from './pages/Dashboard';
 import Generate from './pages/Generate';
 import Leads from './pages/Leads';
-import Pipeline from './pages/Pipeline';
-import Campaigns from './pages/Campaigns';
-import Followups from './pages/Followups';
-import InboxPage from './pages/Inbox';
-import Reports from './pages/Reports';
-import Exports from './pages/Exports';
-import Automation from './pages/Automation';
-import { SettingsPage, LogsPage } from './pages/System';
+import { SourcesPage, JobsPage } from './pages/SourcesJobs';
+import { ExportsPage, SettingsPage, LogsPage } from './pages/Ops';
 
-type Route = 'dashboard' | 'generate' | 'leads' | 'pipeline' | 'campaigns' | 'followups' | 'inbox' | 'reports' | 'exports' | 'automation' | 'settings' | 'logs';
+type Route = 'dashboard' | 'generate' | 'leads' | 'sources' | 'jobs' | 'exports' | 'settings' | 'logs';
 
 const Logo = () => (
-  <svg width="30" height="30" viewBox="0 0 32 32" className="shrink-0">
-    <rect width="32" height="32" rx="8" fill="#152238" />
-    <rect width="32" height="32" rx="8" fill="none" stroke="#223154" />
-    <path d="M8 22V10l8 6 8-6v12" stroke="#FFB224" strokeWidth="2.4" fill="none" strokeLinecap="round" strokeLinejoin="round" />
-    <circle cx="16" cy="16" r="2" fill="#4CC9F0" />
+  <svg width="32" height="32" viewBox="0 0 32 32" className="shrink-0">
+    <rect width="32" height="32" rx="7" fill="#152b31" />
+    <rect width="32" height="32" rx="7" fill="none" stroke="#1e3a41" />
+    <circle cx="16" cy="13" r="5.5" fill="none" stroke="#F5B841" strokeWidth="2.4" />
+    <path d="M16 18.5V26M11 26h10" stroke="#6BC6E8" strokeWidth="2.4" strokeLinecap="round" />
+  </svg>
+);
+
+/* faint topo-contour ambient layer */
+const Contours = () => (
+  <svg className="pointer-events-none fixed inset-0 z-0 h-full w-full opacity-[0.16]" aria-hidden>
+    <defs>
+      <radialGradient id="fade" cx="75%" cy="15%" r="70%">
+        <stop offset="0%" stopColor="white" />
+        <stop offset="100%" stopColor="white" stopOpacity="0" />
+      </radialGradient>
+      <mask id="cfade"><rect width="100%" height="100%" fill="url(#fade)" /></mask>
+    </defs>
+    <g mask="url(#cfade)" fill="none" stroke="#2DD4BF" strokeWidth="1">
+      <path d="M-50 120 C 200 40, 420 200, 700 110 S 1200 60, 1500 150" />
+      <path d="M-50 160 C 210 80, 430 240, 710 150 S 1210 100, 1520 190" />
+      <path d="M-50 200 C 220 120, 440 280, 720 190 S 1220 140, 1540 230" />
+      <path d="M-50 250 C 240 170, 460 330, 740 240 S 1240 190, 1560 280" opacity="0.7" />
+      <path d="M-50 310 C 260 230, 480 390, 760 300 S 1260 250, 1580 340" opacity="0.5" />
+      <path d="M-50 380 C 280 300, 500 460, 780 370 S 1280 320, 1600 410" opacity="0.35" />
+    </g>
   </svg>
 );
 
 function Shell() {
   const { state, dispatch } = useStore();
-  const [route, setRoute] = useState<Route>(() => (localStorage.getItem('leadflow-route') as Route) || 'dashboard');
-  const [bellOpen, setBellOpen] = useState(false);
+  const [route, setRoute] = useState<Route>(() => (localStorage.getItem('leadharvest-route') as Route) || 'dashboard');
+  useEffect(() => { localStorage.setItem('leadharvest-route', route); }, [route]);
 
-  useEffect(() => { localStorage.setItem('leadflow-route', route); }, [route]);
+  const activeJob = state.jobs.find((j) => ['Running', 'Paused', 'Queued'].includes(j.status));
+  const retryOpen = state.retry.filter((r) => r.status === 'Waiting').length;
 
-  const me = state.users.find((u) => u.id === state.currentUserId) ?? state.users[0];
-  const dueCount = state.followups.filter((f) => f.status === 'Pending' && new Date(f.due_at).getTime() <= Date.now()).length;
-  const pendingReplies = state.replies.filter((r) => !r.processed).length;
-  const unread = state.notifications.filter((n) => !n.read).length;
-
-  const NAV: { k: Route; label: string; icon: React.ReactNode; badge?: number; badgeTone?: string; section: string }[] = [
-    { k: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard size={15} />, section: 'Overview' },
-    { k: 'generate', label: 'Generate Leads', icon: <Radar size={15} />, section: 'Overview' },
-    { k: 'leads', label: 'Lead Database', icon: <Database size={15} />, badge: state.leads.length, section: 'CRM' },
-    { k: 'pipeline', label: 'CRM Pipeline', icon: <Columns size={15} />, section: 'CRM' },
-    { k: 'campaigns', label: 'Campaigns', icon: <Megaphone size={15} />, badge: state.campaigns.filter((c) => c.status === 'Active').length, badgeTone: 'green', section: 'Outreach' },
-    { k: 'followups', label: 'Follow-ups', icon: <Clock size={15} />, badge: dueCount || undefined, badgeTone: 'red', section: 'Outreach' },
-    { k: 'inbox', label: 'Inbox', icon: <InboxIcon size={15} />, badge: pendingReplies || undefined, badgeTone: 'amber', section: 'Outreach' },
-    { k: 'reports', label: 'Reports', icon: <BarChart3 size={15} />, section: 'Insights' },
-    { k: 'exports', label: 'Exports', icon: <FileDown size={15} />, section: 'Insights' },
-    { k: 'automation', label: 'Automation', icon: <Zap size={15} />, section: 'System' },
-    { k: 'settings', label: 'Settings', icon: <SettingsIcon size={15} />, section: 'System' },
-    { k: 'logs', label: 'Logs', icon: <ScrollText size={15} />, section: 'System' },
+  const NAV: { k: Route; label: string; icon: React.ReactNode; badge?: number; badgeTone?: 'amber' | 'red' | 'slate' }[] = [
+    { k: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard size={15} /> },
+    { k: 'generate', label: 'Generate Leads', icon: <Radar size={15} />, badge: activeJob ? 1 : undefined, badgeTone: 'amber' },
+    { k: 'leads', label: 'Lead Database', icon: <Database size={15} />, badge: state.leads.length, badgeTone: 'slate' },
+    { k: 'sources', label: 'Sources', icon: <Map size={15} /> },
+    { k: 'jobs', label: 'Jobs', icon: <Briefcase size={15} />, badge: retryOpen || undefined, badgeTone: 'red' },
+    { k: 'exports', label: 'Exports', icon: <FileDown size={15} /> },
+    { k: 'settings', label: 'Settings', icon: <SettingsIcon size={15} /> },
+    { k: 'logs', label: 'Logs', icon: <ScrollText size={15} /> },
   ];
 
   const page = {
-    dashboard: <Dashboard />, generate: <Generate />, leads: <Leads />, pipeline: <Pipeline />,
-    campaigns: <Campaigns />, followups: <Followups />, inbox: <InboxPage />, reports: <Reports />,
-    exports: <Exports />, automation: <Automation />, settings: <SettingsPage />, logs: <LogsPage />,
+    dashboard: <Dashboard />, generate: <Generate />, leads: <Leads />, sources: <SourcesPage />,
+    jobs: <JobsPage />, exports: <ExportsPage />, settings: <SettingsPage />, logs: <LogsPage />,
   }[route];
-
-  const sections = Array.from(new Set(NAV.map((n) => n.section)));
 
   return (
     <div className="flex min-h-screen">
+      <Contours />
       {/* sidebar */}
-      <aside className="sticky top-0 hidden h-screen w-[218px] shrink-0 flex-col border-r border-line bg-panel/70 backdrop-blur md:flex">
+      <aside className="sticky top-0 hidden h-screen w-[212px] shrink-0 flex-col border-r border-line bg-panel/75 backdrop-blur md:flex">
         <div className="flex items-center gap-2.5 border-b border-linesoft px-4 py-4">
           <Logo />
           <div>
-            <p className="font-display text-[15px] font-bold leading-tight tracking-tight text-ink">LeadFlow <span className="text-amber">OS</span></p>
-            <p className="text-[9px] font-bold uppercase tracking-[0.14em] text-faint">Business Automation</p>
+            <p className="font-display text-[15px] font-bold leading-tight tracking-wide text-ink">LEAD<span className="text-amber">HARVEST</span></p>
+            <p className="font-mono text-[8px] font-semibold uppercase tracking-[0.2em] text-faint">public data automation</p>
           </div>
         </div>
         <nav className="flex-1 overflow-y-auto px-2.5 py-3">
-          {sections.map((sec) => (
-            <div key={sec} className="mb-3">
-              <p className="mb-1 px-2 text-[9px] font-bold uppercase tracking-[0.16em] text-faint/70">{sec}</p>
-              {NAV.filter((n) => n.section === sec).map((n) => (
-                <button
-                  key={n.k}
-                  onClick={() => setRoute(n.k)}
-                  className={`focusable group mb-0.5 flex w-full items-center gap-2.5 rounded-lg px-2.5 py-[7px] text-left text-[12.5px] font-bold transition-all duration-150 ${
-                    route === n.k ? 'bg-amber/12 text-amber-300 shadow-[inset_2px_0_0_#FFB224]' : 'text-muted hover:bg-panel2 hover:text-ink'
-                  }`}
-                >
-                  <span className={route === n.k ? 'text-amber' : 'text-faint group-hover:text-muted'}>{n.icon}</span>
-                  <span className="flex-1">{n.label}</span>
-                  {n.badge !== undefined && n.badge > 0 && (
-                    <span className={`rounded-md px-1.5 py-0.5 font-display text-[9.5px] font-bold tabular ${
-                      n.badgeTone === 'red' ? 'bg-red-400/15 text-red-300' : n.badgeTone === 'green' ? 'bg-emerald-400/15 text-emerald-300' : n.badgeTone === 'amber' ? 'bg-amber/15 text-amber-300' : 'bg-panel2 text-faint'
-                    }`}>
-                      {n.badge > 999 ? '999+' : n.badge}
-                    </span>
-                  )}
-                </button>
-              ))}
-            </div>
+          <p className="mb-2 px-2 font-mono text-[8.5px] font-semibold uppercase tracking-[0.2em] text-faint/70">Operations</p>
+          {NAV.map((n) => (
+            <button
+              key={n.k}
+              onClick={() => setRoute(n.k)}
+              className={`focusable group mb-0.5 flex w-full items-center gap-2.5 rounded-md px-2.5 py-[7.5px] text-left text-[12px] font-bold transition-all duration-150 ${
+                route === n.k ? 'bg-amber/12 text-amber-300 shadow-[inset_2px_0_0_#F5B841]' : 'text-muted hover:bg-panel2 hover:text-ink'
+              }`}
+            >
+              <span className={route === n.k ? 'text-amber' : 'text-faint group-hover:text-muted'}>{n.icon}</span>
+              <span className="flex-1">{n.label}</span>
+              {n.badge !== undefined && n.badge > 0 && (
+                <span className={`rounded-[4px] px-1.5 py-0.5 font-mono text-[9px] font-semibold tabular ${
+                  n.badgeTone === 'red' ? 'bg-red-400/15 text-red-300' : n.badgeTone === 'amber' ? 'bg-amber/15 text-amber-300' : 'bg-panel2 text-faint'
+                }`}>
+                  {n.badge > 999 ? '999+' : n.badge}
+                </span>
+              )}
+            </button>
           ))}
         </nav>
         <div className="border-t border-linesoft p-3">
-          <div className="flex items-center gap-2.5 rounded-lg border border-linesoft bg-panel2/60 px-2.5 py-2">
-            <Avatar name={me.name} color={me.color} size={30} />
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-[12px] font-bold text-ink">{me.name}</p>
-              <p className="text-[9px] font-bold uppercase tracking-wider text-faint">{me.role}</p>
+          <div className="rounded-md border border-linesoft bg-panel2/60 px-3 py-2.5">
+            <div className="flex items-center justify-between">
+              <span className="font-mono text-[9px] font-semibold uppercase tracking-[0.14em] text-faint">Engine</span>
+              <span className={`flex items-center gap-1.5 font-mono text-[9.5px] font-bold ${state.engineOn ? 'text-emerald-300' : 'text-faint'}`}>
+                <span className={`h-1.5 w-1.5 rounded-full ${state.engineOn ? 'dot-live bg-emerald-400' : 'bg-faint'}`} />
+                {state.engineOn ? 'LIVE' : 'PAUSED'}
+              </span>
             </div>
-            <span className={`h-2 w-2 rounded-full ${state.settings.engineOn ? 'dot-live bg-emerald-400' : 'bg-faint'}`} title={state.settings.engineOn ? 'Engine running' : 'Engine stopped'} />
+            <button
+              onClick={() => dispatch({ type: 'SET_ENGINE', on: !state.engineOn })}
+              className="focusable mt-2 w-full rounded-[4px] border border-line bg-panel py-1 font-display text-[10px] font-bold uppercase tracking-widest text-muted transition-colors hover:border-amber/50 hover:text-amber-300"
+            >
+              {state.engineOn ? 'Pause engine' : 'Resume engine'}
+            </button>
           </div>
         </div>
       </aside>
 
       {/* main */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* topbar */}
         <header className="sticky top-0 z-30 flex items-center gap-3 border-b border-line bg-bg/85 px-4 py-2.5 backdrop-blur md:px-6">
           <div className="flex items-center gap-2 md:hidden"><Logo /></div>
-          <div className="min-w-0">
-            <p className="font-display text-[15px] font-bold leading-tight text-ink capitalize">
-              {NAV.find((n) => n.k === route)?.label}
-            </p>
-            <p className="hidden text-[10px] font-semibold text-faint sm:block">
-              {state.settings.company} · {me.role === 'Admin' ? 'full control' : 'sales workspace'}
+          <div className="hidden min-w-0 items-center gap-2 sm:flex">
+            <ListChecks size={13} className="text-faint" />
+            <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.16em] text-faint">
+              no api keys · sqlite · playwright adapters
             </p>
           </div>
-
-          <div className="ml-auto flex items-center gap-2">
-            <span className={`hidden items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-bold sm:flex ${
-              state.settings.engineOn ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-300' : 'border-line bg-panel2 text-faint'
-            }`}>
-              <span className={`h-1.5 w-1.5 rounded-full ${state.settings.engineOn ? 'dot-live bg-emerald-400' : 'bg-faint'}`} />
-              ENGINE {state.settings.engineOn ? 'LIVE' : 'PAUSED'}
-            </span>
-
-            {/* notifications */}
-            <div className="relative">
-              <button
-                onClick={() => setBellOpen((o) => !o)}
-                className="focusable relative rounded-lg border border-line bg-panel2 p-2 text-muted transition-colors hover:border-amber/40 hover:text-ink"
-                aria-label="Notifications"
-              >
-                <Bell size={15} />
-                {unread > 0 && (
-                  <span className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-red-500 px-1 font-display text-[9px] font-bold text-white">
-                    {unread}
-                  </span>
-                )}
+          <div className="ml-auto flex items-center gap-2.5">
+            {activeJob && (
+              <button onClick={() => setRoute('generate')} className="focusable hidden w-[230px] rounded-md border border-amber/30 bg-amber/8 px-3 py-1.5 text-left transition-colors hover:bg-amber/15 lg:block">
+                <div className="flex items-center justify-between font-mono text-[9px] font-bold uppercase tracking-wider text-amber-300">
+                  <span>{activeJob.id} · {activeJob.status}</span>
+                  <span className="tabular">{activeJob.progress}%</span>
+                </div>
+                <div className="mt-1"><Progress value={activeJob.progress} h={4} striped={activeJob.status === 'Running'} /></div>
               </button>
-              {bellOpen && (
-                <>
-                  <button className="fixed inset-0 z-30 cursor-default" onClick={() => setBellOpen(false)} aria-label="Close notifications" />
-                  <div className="anim-pop absolute right-0 z-40 mt-2 w-[330px] rounded-xl border border-line bg-panel shadow-2xl">
-                    <div className="flex items-center justify-between border-b border-linesoft px-4 py-2.5">
-                      <span className="font-display text-xs font-bold text-ink">Notifications</span>
-                      <button onClick={() => dispatch({ type: 'NOTIF_READ', all: true })} className="focusable text-[10px] font-bold text-amber-300 hover:underline">
-                        <span className="inline-flex items-center gap-1"><CheckCheck size={11} /> mark all read</span>
-                      </button>
-                    </div>
-                    <div className="max-h-[330px] overflow-y-auto p-1.5">
-                      {state.notifications.slice(0, 10).map((n) => (
-                        <div key={n.id} className={`rounded-lg px-3 py-2 ${n.read ? '' : 'bg-amber/8'}`}>
-                          <p className={`text-[11px] font-semibold leading-snug ${n.read ? 'text-muted' : 'text-ink'}`}>{n.text}</p>
-                          <p className="mt-0.5 text-[9px] font-bold uppercase tracking-wide text-faint">{n.kind} · {timeAgo(n.ts)}</p>
-                        </div>
-                      ))}
-                      {state.notifications.length === 0 && <p className="p-4 text-center text-[11px] text-faint">No notifications.</p>}
-                    </div>
-                  </div>
-                </>
-              )}
-            </div>
-
-            {/* user switch */}
-            <select
-              value={me.id}
-              onChange={(e) => dispatch({ type: 'SET_USER', id: e.target.value })}
-              className="focusable rounded-lg border border-line bg-panel2 px-2 py-1.5 text-[11px] font-bold text-ink"
-              title="Switch user (role-based access demo)"
-            >
-              {state.users.map((u) => <option key={u.id} value={u.id}>{u.name} · {u.role}</option>)}
-            </select>
+            )}
+            <Chip tone={retryOpen > 0 ? 'amber' : 'green'}>
+              retry {retryOpen}
+            </Chip>
+            <Chip tone="cyan">{state.leads.length} leads</Chip>
           </div>
         </header>
 
         {/* mobile nav */}
         <div className="flex gap-1 overflow-x-auto border-b border-line bg-panel/60 px-3 py-2 md:hidden">
           {NAV.map((n) => (
-            <button
-              key={n.k}
-              onClick={() => setRoute(n.k)}
-              className={`focusable shrink-0 rounded-lg px-3 py-1.5 text-[11px] font-bold transition-colors ${route === n.k ? 'bg-amber text-[#1a1200]' : 'bg-panel2 text-muted'}`}
-            >
+            <button key={n.k} onClick={() => setRoute(n.k)}
+              className={`focusable shrink-0 rounded-md px-3 py-1.5 font-display text-[10.5px] font-bold uppercase tracking-wide transition-colors ${route === n.k ? 'bg-amber text-[#241a00]' : 'bg-panel2 text-muted'}`}>
               {n.label}
             </button>
           ))}
@@ -203,8 +161,10 @@ function Shell() {
           <div key={route} className="anim-rise">{page}</div>
         </main>
 
-        <footer className="border-t border-linesoft px-6 py-3 text-[10px] font-semibold text-faint">
-          LeadFlow OS · end-to-end business automation · lead discovery → CRM → outreach → replies → pipeline → reports · demo intervals compressed · compliance guards enforced
+        <footer className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-linesoft px-6 py-3 font-mono text-[9.5px] font-semibold uppercase tracking-wider text-faint">
+          <span>LeadHarvest · public-data lead automation</span>
+          <span className="hidden sm:inline">query → collect → enrich → normalize → dedupe → score → store → export</span>
+          <span className="ml-auto text-amber-300/70">zero api keys required</span>
         </footer>
       </div>
 
@@ -235,7 +195,7 @@ function ToastHost() {
         <button
           key={t.id}
           onClick={() => dispatch({ type: 'DISMISS_TOAST', id: t.id })}
-          className={`anim-toast pointer-events-auto flex items-start gap-2.5 rounded-xl border bg-panel/95 px-3.5 py-3 text-left text-[12px] font-bold shadow-2xl backdrop-blur ${tone[t.tone]}`}
+          className={`anim-toast pointer-events-auto flex items-start gap-2.5 rounded-md border bg-panel/95 px-3.5 py-3 text-left text-[11.5px] font-bold shadow-2xl backdrop-blur ${tone[t.tone]}`}
         >
           <span className={`mt-1 h-2 w-2 shrink-0 rounded-full ${dot[t.tone]}`} />
           {t.text}

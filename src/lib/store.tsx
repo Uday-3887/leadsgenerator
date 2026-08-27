@@ -1,18 +1,24 @@
-import { createContext, useContext, useEffect, useReducer, type ReactNode } from 'react';
-import type {
-  AppState, AutomationRule, Campaign, Channel, CrmStatus, FollowUp, GenFilters, Intent,
-  Lead, LogEntry, Message, Notification, Reply, ScoreWeights, Settings, Task, Toast, User,
-} from './types';
+import { createContext, useContext, useEffect, useReducer, type Dispatch, type ReactNode } from 'react';
 import {
-  REPLY_POOL, applyCreationRules, chance, classifyReply, clamp, expandQueries, fillTemplate,
-  finalizeLead, findDuplicate, generateRawLead, intentMeta, isoNow, matchesFilters, mergeLead,
-  minutesFromNow, normalizeEmail, normalizeUrl, rint, uid, FOLLOWUP_TEMPLATES, validPhone, normalizePhone,
+  backoffDelay, chance, CITY_AREAS, daysAgo, expandQueries, finalizeLead, findDuplicate, generateRecord,
+  hasSocial, isoNow, mergeLead, mulberry32, normalizeEmail, normalizePhone, normalizeUrl, pick, rint,
+  scoreLead, simulateEnrichment, uid, verifyLead,
 } from './engine';
-import { buildSeed, SEED_VERSION } from './seed';
+import { SOURCE_NAMES, type GenFilters, type Job, type Lead, type LogEntry, type RetryItem, type Settings, type SourceKey, type SourceState, type Toast, type ExportRecord } from './types';
 
-const KEY = `leadflow-state-${SEED_VERSION}`;
-
-/* ================= actions ================= */
+export interface AppState {
+  tick: number;
+  engineOn: boolean;
+  leads: Lead[];
+  jobs: Job[];
+  retry: RetryItem[];
+  logs: LogEntry[];
+  sources: SourceState[];
+  exports: ExportRecord[];
+  settings: Settings;
+  toasts: Toast[];
+  domainHeat: Record<string, number>;
+}
 
 export type Action =
   | { type: 'TICK' }
@@ -20,601 +26,486 @@ export type Action =
   | { type: 'PAUSE_JOB'; id: string }
   | { type: 'RESUME_JOB'; id: string }
   | { type: 'STOP_JOB'; id: string }
-  | { type: 'RETRY_JOB'; id: string }
-  | { type: 'START_ENRICH'; category: string; location: string }
-  | { type: 'SET_STATUS'; leadId: string; status: CrmStatus }
-  | { type: 'ASSIGN'; leadId: string; userId: string | null }
-  | { type: 'ADD_NOTE'; leadId: string; text: string }
-  | { type: 'SCHEDULE_FOLLOWUP'; leadId: string; minutes: number; channel: Channel; note: string | null }
-  | { type: 'CANCEL_FOLLOWUP'; id: string }
-  | { type: 'SEND_FOLLOWUP_NOW'; id: string }
-  | { type: 'SEND_MANUAL'; leadId: string; channel: Channel; subject: string; body: string }
-  | { type: 'ADD_TASK'; leadId: string | null; title: string; priority: Task['priority']; assignedTo: string; dueMin: number }
-  | { type: 'COMPLETE_TASK'; id: string }
-  | { type: 'CREATE_CAMPAIGN'; campaign: Campaign }
-  | { type: 'SET_CAMPAIGN_STATUS'; id: string; status: Campaign['status'] }
-  | { type: 'TOGGLE_RULE'; id: string }
-  | { type: 'APPLY_REPLY'; replyId: string }
-  | { type: 'NOTIF_READ'; all?: boolean }
-  | { type: 'SET_USER'; id: string }
+  | { type: 'RETRY_FAILED' }
+  | { type: 'SET_ENGINE'; on: boolean }
   | { type: 'SET_SETTINGS'; patch: Partial<Settings> }
-  | { type: 'SET_WEIGHTS'; weights: ScoreWeights }
+  | { type: 'TOGGLE_SOURCE'; key: SourceKey }
+  | { type: 'LOG_EXPORT'; kind: 'CSV' | 'Excel'; filename: string; rows: number; note: string }
   | { type: 'RESET' }
   | { type: 'TOAST'; tone: Toast['tone']; text: string }
   | { type: 'DISMISS_TOAST'; id: string };
 
-/* ================= helpers ================= */
+export const COMPRESSION = 10; // demo time-compression: 120s cooldown → 12s on screen
+const TICK_MS = 1300;
+const LS_KEY = 'leadharvest-v1';
 
-const rng = () => Math.random();
+/* ---------------- helpers ---------------- */
 
-const log = (logs: LogEntry[], level: LogEntry['level'], module: string, text: string): LogEntry[] =>
-  [{ id: uid('log'), ts: isoNow(), level, module, text }, ...logs].slice(0, 400);
+const mkLog = (
+  logs: LogEntry[], job_id: string | null, source: string, query: string | null, action: string,
+  status: LogEntry['status'], text: string, http: number | null = null, retry: number | null = null, count: number | null = null,
+): LogEntry[] =>
+  [{ id: uid('log'), ts: isoNow(), job_id, source, query, action, status, http, retry, count, text }, ...logs].slice(0, 400);
 
-const notify = (list: Notification[], kind: Notification['kind'], text: string): Notification[] =>
-  [{ id: uid('ntf'), ts: isoNow(), kind, text, read: false }, ...list].slice(0, 40);
+const toast = (toasts: Toast[], tone: Toast['tone'], text: string): Toast[] =>
+  [...toasts, { id: uid('t'), tone, text }].slice(-4);
 
-const act = (leadId: string, type: import('./types').Activity['type'], text: string, user: string | null) => ({
-  id: uid('act'), lead_id: leadId, ts: isoNow(), type, text, user,
+const defaultSettings = (): Settings => ({
+  maxConcurrentRequests: 5,
+  maxRequestsPerDomain: 1,
+  minDomainDelay: 3,
+  requestTimeout: 20,
+  maxRetries: 5,
+  domainCooldownSeconds: 120,
+  minRetryDelay: 5,
+  maxContactPages: 5,
+  enable: { maps: true, directories: true, facebook: true, instagram: true, linkedin: true, website: true },
 });
 
-const TERMINAL: CrmStatus[] = ['Interested', 'Meeting Scheduled', 'Proposal Sent', 'Negotiation', 'Won', 'Lost', 'Not Interested', 'Invalid'];
+const mkSources = (): SourceState[] => [
+  { key: 'maps', name: 'Google Maps', kind: 'Playwright · public listings', status: 'Available', cooldown_until: null, requests: 214, found: 118, blocked: 3, last_http: 200, note: 'Scrolling result list · resilient selectors' },
+  { key: 'directories', name: 'Business Directories', kind: 'HTTPX + BeautifulSoup', status: 'Available', cooldown_until: null, requests: 96, found: 61, blocked: 5, last_http: 200, note: 'Justdial · IndiaMART · Sulekha' },
+  { key: 'facebook', name: 'Facebook Public', kind: 'Public pages only', status: 'Available', cooldown_until: null, requests: 18, found: 6, blocked: 9, last_http: 200, note: 'Stops at login wall — never bypasses' },
+  { key: 'instagram', name: 'Instagram Public', kind: 'Public profiles only', status: 'Unavailable', cooldown_until: null, requests: 7, found: 2, blocked: 7, last_http: 403, note: 'Login wall detected — source skipped' },
+  { key: 'linkedin', name: 'LinkedIn Public', kind: 'Company pages only', status: 'Unavailable', cooldown_until: null, requests: 3, found: 0, blocked: 3, last_http: 403, note: 'Auth challenge — source skipped' },
+  { key: 'website', name: 'Website Crawler', kind: 'HTTPX · BS4 · Playwright fallback', status: 'Available', cooldown_until: null, requests: 152, found: 87, blocked: 11, last_http: 200, note: '/contact, /about · robots.txt respected' },
+];
 
-const cancelPendingFor = (followups: FollowUp[], leadId: string, note: string): FollowUp[] =>
-  followups.map((f) => (f.lead_id === leadId && f.status === 'Pending' ? { ...f, status: 'Cancelled' as const, note } : f));
+/* ---------------- seed ---------------- */
 
-/* ================= reply application (rule engine) ================= */
-
-const applyReplyEffects = (
-  st: AppState, reply: Reply, auto: boolean,
-): { state: AppState; applied: boolean } => {
-  const cls = classifyReply(reply.text);
-  const meta = intentMeta(cls.intent);
-  let { leads, followups, tasks, logs, notifications, campaigns, rules, activities } = st;
-  const lead = leads.find((l) => l.id === reply.lead_id);
-  if (!lead) return { state: st, applied: false };
-
-  // unsubscribe is always enforced (compliance)
-  const enforce = cls.intent === 'Unsubscribe' || auto;
-  const next: AppState = { ...st };
-
-  if (cls.intent === 'Unsubscribe') {
-    leads = leads.map((l) => (l.id === lead.id ? { ...l, do_not_contact: true, crm_status: 'Not Interested', next_followup_at: null, updated_at: isoNow() } : l));
-    followups = cancelPendingFor(followups, lead.id, 'Cancelled — unsubscribe (compliance)');
-    logs = log(logs, 'EVENT', 'compliance', `Unsubscribe honoured · do_not_contact=true · ${lead.business_name}`);
-    activities = [...activities, act(lead.id, 'system', 'Do-Not-Contact flag set — all outreach cancelled (compliance rule)', 'Compliance Guard')];
-    rules = rules.map((r) => (r.id === 'rule-dnc' ? { ...r, fired: r.fired + 1 } : r));
-  } else if (enforce && meta.status) {
-    const newStatus: CrmStatus = meta.status;
-    leads = leads.map((l) => (l.id === lead.id ? { ...l, crm_status: newStatus, next_followup_at: null, updated_at: isoNow() } : l));
-    if (TERMINAL.includes(newStatus)) followups = cancelPendingFor(followups, lead.id, 'Cancelled — reply received');
-    activities = [...activities, act(lead.id, 'status', `Automation: status → ${meta.status} (reply intent: ${cls.intent})`, 'Rule Engine')];
-    rules = rules.map((r) => (r.id === 'rule-reply' ? { ...r, fired: r.fired + 1 } : r));
-    if (meta.task) {
-      const assignee = lead.assigned_to ?? 'u-aarav';
-      const t: Task = { id: uid('t'), lead_id: lead.id, title: `${meta.task} — ${lead.business_name}`, description: `Auto-created from ${cls.intent} reply`, assigned_to: assignee, due_date: minutesFromNow(240), priority: cls.intent === 'Meeting Request' ? 'High' : 'Medium', status: 'Open', created_at: isoNow() };
-      tasks = [...tasks, t];
-      activities = [...activities, act(lead.id, 'task', `Task created: ${meta.task}`, 'Rule Engine')];
+const buildSeed = (): AppState => {
+  const rng = mulberry32(20260117);
+  const leads: Lead[] = [];
+  const ingest = (raw: Lead, jobId: string) => {
+    const l = finalizeLead({ ...raw, job_id: jobId });
+    const dup = findDuplicate(leads, l);
+    if (dup) { Object.assign(dup, mergeLead(dup, l)); return; }
+    leads.push(l);
+  };
+  const jobs: [string, string, string, number][] = [
+    ['JOB-1041', 'Gyms & Fitness Centers', 'Bengaluru', 40],
+    ['JOB-1042', 'Restaurants & Cafes', 'Pune', 26],
+    ['JOB-1043', 'Dental Clinics', 'Nagpur', 18],
+  ];
+  for (const [jid, cat, city, n] of jobs) {
+    const areas = CITY_AREAS[city].areas;
+    for (let i = 0; i < n; i++) {
+      const key: SourceKey = rng() < 0.55 ? 'maps' : 'directories';
+      const raw = generateRecord(cat, city, key, rng, areas[i % areas.length], rng() < 0.08 ? leads[rint(rng, 0, leads.length - 1)] : null);
+      raw.created_at = daysAgo(rint(rng, 1, 9), rint(rng, 0, 20));
+      raw.updated_at = raw.created_at;
+      ingest(raw, jid);
     }
-    if (cls.intent === 'Interested') notifications = notify(notifications, 'reply', `Interested reply from ${lead.business_name}`);
-    if (cls.intent === 'Meeting Request') notifications = notify(notifications, 'meeting', `Meeting requested by ${lead.business_name}`);
-    if (cls.intent === 'Call Me') notifications = notify(notifications, 'reply', `Callback requested: ${lead.business_name}`);
-  } else if (enforce && cls.intent === 'Out of Office') {
-    followups = followups.map((f) => (f.lead_id === lead.id && f.status === 'Pending' ? { ...f, due_at: minutesFromNow(60 * 24 * 3), note: 'Snoozed — out of office' } : f));
-    activities = [...activities, act(lead.id, 'followup', 'Out of office — follow-up snoozed 3 days', 'Rule Engine')];
   }
-
-  if (cls.intent === 'Meeting Request' || cls.intent === 'Interested') {
-    campaigns = campaigns.map((c) => (c.id === reply.campaign_id ? { ...c, interested: c.interested + 1 } : c));
+  // enrich a slice of website-owning leads
+  for (const l of leads.filter((x) => x.website).slice(0, 22)) {
+    const res = simulateEnrichment(l, rng, 5);
+    if (res.status === 'Blocked (robots)') { l.enrichment_status = res.status; continue; }
+    l.enrichment_status = res.status;
+    l.email = l.email ?? res.email;
+    l.phone = l.phone ?? res.phone;
+    l.address = l.address ?? res.address;
+    l.facebook_url = l.facebook_url ?? res.facebook;
+    l.instagram_url = l.instagram_url ?? res.instagram;
+    l.linkedin_url = l.linkedin_url ?? res.linkedin;
+    l.other_social_urls = l.other_social_urls ?? res.other;
+    l.website_verified = res.status === 'Enriched' && chance(rng, 0.8);
+    l.lead_score = scoreLead(l);
+    l.verification_status = verifyLead(l);
   }
+  const stats = (jid: string) => {
+    const own = leads.filter((l) => l.job_id === jid);
+    return {
+      phones_found: own.filter((l) => normalizePhone(l.phone)).length,
+      emails_found: own.filter((l) => normalizeEmail(l.email)).length,
+      websites_found: own.filter((l) => normalizeUrl(l.website)).length,
+      social_profiles_found: own.filter(hasSocial).length,
+      verified_found: own.filter((l) => l.verification_status === 'Verified').length,
+      excellent_found: own.filter((l) => l.lead_score >= 90).length,
+    };
+  };
+  const jobObjs: Job[] = [
+    { id: 'JOB-1041', category: 'Gyms & Fitness Centers', location: 'Bengaluru', target: 40, status: 'Completed', raw_found: 57, unique_found: 0, duplicates_removed: 6, progress: 100, queries: [], done_queries: expandQueries('Gyms & Fitness Centers', 'Bengaluru').slice(0, 12), sources: [], done_sources: ['maps', 'directories', 'facebook', 'instagram', 'linkedin', 'website'], started_at: daysAgo(6, 5), completed_at: daysAgo(6, 3), last_error: null, created_at: daysAgo(6, 5), current_source: null, current_query: null, filters: { requirePhone: false, requireEmail: false, requireWebsite: false, minRating: 0, minReviews: 0, crawlWebsites: true, searchSocial: true, removeDuplicates: true, validateContacts: true }, ...stats('JOB-1041') },
+    { id: 'JOB-1042', category: 'Restaurants & Cafes', location: 'Pune', target: 60, status: 'Partial', raw_found: 34, unique_found: 0, duplicates_removed: 4, progress: 53, queries: [], done_queries: expandQueries('Restaurants & Cafes', 'Pune').slice(0, 8), sources: [], done_sources: ['maps', 'directories', 'website'], started_at: daysAgo(3, 8), completed_at: daysAgo(3, 6), last_error: 'Queries exhausted at 53% of target — stopped honestly, no fabrication', created_at: daysAgo(3, 8), current_source: null, current_query: null, filters: { requirePhone: false, requireEmail: false, requireWebsite: false, minRating: 0, minReviews: 0, crawlWebsites: true, searchSocial: false, removeDuplicates: true, validateContacts: true }, ...stats('JOB-1042') },
+    { id: 'JOB-1043', category: 'Dental Clinics', location: 'Nagpur', target: 18, status: 'Completed', raw_found: 24, unique_found: 0, duplicates_removed: 3, progress: 100, queries: [], done_queries: expandQueries('Dental Clinics', 'Nagpur').slice(0, 6), sources: [], done_sources: ['maps', 'directories', 'website'], started_at: daysAgo(1, 4), completed_at: daysAgo(1, 3), last_error: null, created_at: daysAgo(1, 4), current_source: null, current_query: null, filters: { requirePhone: false, requireEmail: false, requireWebsite: false, minRating: 0, minReviews: 0, crawlWebsites: true, searchSocial: false, removeDuplicates: true, validateContacts: true }, ...stats('JOB-1043') },
+  ];
+  for (const j of jobObjs) j.unique_found = leads.filter((l) => l.job_id === j.id).length;
 
-  next.leads = leads; next.followups = followups; next.tasks = tasks; next.logs = logs;
-  next.notifications = notifications; next.campaigns = campaigns; next.rules = rules; next.activities = activities;
-  return { state: next, applied: enforce };
+  let logs: LogEntry[] = [];
+  logs = mkLog(logs, null, 'system', null, 'boot', 'INFO', 'Engine started · SQLite browser store attached · 6 source adapters registered');
+  logs = mkLog(logs, 'JOB-1043', 'Google Maps', 'dental clinics in Dharampeth, Nagpur', 'scrape', 'OK', '200 · 7 results parsed', 200, null, 7);
+  logs = mkLog(logs, 'JOB-1043', 'Website Crawler', null, 'enrich', 'WARN', 'robots.txt disallows /contact on smilecraft.in — skipped politely', null, null, null);
+  logs = mkLog(logs, 'JOB-1042', 'LinkedIn Public', 'restaurants in Baner, Pune', 'scrape', 'WARN', '403 auth challenge — source marked unavailable, partial data saved', 403);
+  logs = mkLog(logs, 'JOB-1041', 'Business Directories', 'gyms in Koramangala, Bengaluru', 'scrape', 'WARN', '429 Too Many Requests — Retry-After 45s respected, domain cooled down', 429, 1);
+  logs = mkLog(logs, 'JOB-1043', 'orchestrator', null, 'finalize', 'INFO', 'Dedupe pass: 3 records merged (phone + name·city keys)');
+
+  return {
+    tick: 0,
+    engineOn: true,
+    leads,
+    jobs: jobObjs,
+    retry: [
+      { id: uid('rt'), job_id: 'JOB-1041', domain: 'justdial.com', source: 'Business Directories', query: 'fitness centers in HSR Layout, Bengaluru', retry_count: 2, next_retry_at: new Date(Date.now() - 60000).toISOString(), last_http_status: 429, last_error: 'Too Many Requests — Retry-After honored', status: 'Waiting' },
+      { id: uid('rt'), job_id: 'JOB-1042', domain: 'instagram.com', source: 'Instagram Public', query: 'restaurants in Kothrud, Pune', retry_count: 5, next_retry_at: daysAgo(3), last_http_status: 403, last_error: 'Login wall — gave up after 5 retries', status: 'Dead' },
+    ],
+    logs,
+    sources: mkSources(),
+    exports: [{ id: uid('ex'), ts: daysAgo(1, 2), kind: 'Excel', filename: `leads_export_${new Date(Date.now() - 86400000).toISOString().slice(0, 10)}.xlsx`, rows: 74, note: '7 sheets · filters applied' }],
+    settings: defaultSettings(),
+    toasts: [],
+    domainHeat: {},
+  };
 };
 
-/* ================= tick engine ================= */
+/* ---------------- tick engine ---------------- */
 
-const runTick = (st: AppState): AppState => {
-  if (!st.settings.engineOn) return st;
-  const nowIso = isoNow();
-  const nowMs = Date.now();
-  let { leads, activities, messages, replies, followups, tasks, campaigns, jobs, logs, notifications, rules } = st;
-  let touched = false;
-  const set = () => { touched = true; };
-  const S = st.settings;
+const recount = (leads: Lead[], job: Job): Job => {
+  const own = leads.filter((l) => l.job_id === job.id);
+  return {
+    ...job,
+    unique_found: own.length,
+    phones_found: own.filter((l) => normalizePhone(l.phone)).length,
+    emails_found: own.filter((l) => normalizeEmail(l.email)).length,
+    websites_found: own.filter((l) => normalizeUrl(l.website)).length,
+    social_profiles_found: own.filter(hasSocial).length,
+    verified_found: own.filter((l) => l.verification_status === 'Verified').length,
+    excellent_found: own.filter((l) => l.lead_score >= 90).length,
+    progress: Math.min(100, Math.round((own.length / Math.max(1, job.target)) * 100)),
+  };
+};
 
-  /* ---- 1. lead generation job ---- */
-  let runJob = jobs.find((j) => j.type === 'Lead Scrape' && j.status === 'Running');
-  if (!runJob) {
-    const queued = jobs.find((j) => j.type === 'Lead Scrape' && j.status === 'Queued');
-    if (queued) {
-      runJob = { ...queued, status: 'Running', started_at: queued.started_at ?? nowIso };
-      jobs = jobs.map((j) => (j.id === runJob!.id ? runJob! : j));
-      set();
+const tick = (st: AppState): AppState => {
+  const now = Date.now();
+  const rng = mulberry32(st.tick * 7919 + 17);
+  let { leads, logs, toasts, sources, retry, domainHeat } = st;
+  const jobs = st.jobs.map((j) => ({ ...j, sources: j.sources.map((s) => ({ ...s })) }));
+  sources = sources.map((s) => ({ ...s }));
+  retry = retry.map((r) => ({ ...r }));
+  logs = [...logs];
+  domainHeat = { ...domainHeat };
+  leads = leads.map((l) => ({ ...l }));
+  const tickN = st.tick + 1;
+
+  /* 1 · clear expired cooldowns */
+  for (const s of sources) {
+    if (s.status === 'Rate Limited' && s.cooldown_until && s.cooldown_until <= now) {
+      s.status = 'Available'; s.cooldown_until = null;
+      logs = mkLog(logs, null, s.name, null, 'cooldown', 'INFO', `${s.name} cooldown elapsed — requests resumed`);
     }
   }
-  if (runJob && runJob.type === 'Lead Scrape') {
-    const job = { ...runJob };
-    const q = job.queue[0];
-    if (!q) {
-      job.status = 'Completed'; job.completed_at = nowIso; job.current_query = null;
-      logs = log(logs, 'JOB', 'scraper', `${job.id} completed · ${job.unique} unique / target ${job.target}`);
-      notifications = notify(notifications, 'system', `Lead generation ${job.id} completed · ${job.unique} unique leads`);
-      set();
+
+  /* 2 · retry queue */
+  for (const r of retry) {
+    if (r.status !== 'Waiting' || new Date(r.next_retry_at).getTime() > now) continue;
+    const src = sources.find((s) => s.name === r.source);
+    if (chance(rng, 0.72)) {
+      r.status = 'Resolved';
+      if (src) { src.requests += 1; src.last_http = 200; }
+      logs = mkLog(logs, r.job_id, r.source, r.query, 'retry', 'OK', `Retry #${r.retry_count + 1} succeeded · 200`, 200, r.retry_count + 1);
+      toasts = toast(toasts, 'success', `Retry resolved · ${r.domain} responded 200`);
     } else {
-      job.queue = job.queue.slice(1);
-      job.done_queries = [...job.done_queries, q];
-      job.current_query = q;
-      const areaMatch = q.match(/ in ([^,]+),/);
-      const area = areaMatch ? areaMatch[1] : undefined;
-      const rawN = rint(rng, 6, 13);
-      const fresh: Lead[] = [];
-      let addedRaw = 0;
-      for (let i = 0; i < rawN; i++) {
-        const raw = generateRawLead(job.category, job.location, rng, area);
-        if (!matchesFilters(raw, job.filters)) continue;
-        addedRaw++;
-        const fin = finalizeLead(raw, S.weights);
-        const dupInLeads = findDuplicate(leads, fin);
-        const dupInFresh = dupInLeads ? null : findDuplicate(fresh, fin);
-        if (dupInLeads) {
-          leads = leads.map((l) => (l.id === dupInLeads.id ? mergeLead(l, fin) : l));
-          continue;
+      r.retry_count += 1;
+      if (r.retry_count >= st.settings.maxRetries) {
+        r.status = 'Dead';
+        if (src) { src.blocked += 1; src.last_http = r.last_http_status; }
+        logs = mkLog(logs, r.job_id, r.source, r.query, 'retry', 'ERROR', `Gave up on ${r.domain} after ${r.retry_count} retries (${r.last_http_status})`, r.last_http_status, r.retry_count);
+      } else {
+        const delay = backoffDelay(r.retry_count, st.settings.minRetryDelay, rng) / COMPRESSION;
+        r.next_retry_at = new Date(now + delay * 1000).toISOString();
+        logs = mkLog(logs, r.job_id, r.source, r.query, 'retry', 'WARN', `Retry #${r.retry_count} failed · backoff ${Math.round(delay * COMPRESSION)}s (+jitter)`, r.last_http_status, r.retry_count);
+      }
+    }
+  }
+
+  /* 3 · run active job */
+  let job = jobs.find((j) => j.status === 'Queued');
+  if (job) {
+    job.status = 'Running';
+    job.started_at = isoNow();
+    job.queries = expandQueries(job.category, job.location);
+    job.sources = (['maps', 'directories', 'facebook', 'instagram', 'linkedin', 'website'] as SourceKey[]).map((k) => ({
+      key: k, name: SOURCE_NAMES[k], status: 'Pending' as const, requests: 0, found: 0, blocked: 0, note: null,
+    }));
+    logs = mkLog(logs, job.id, 'orchestrator', null, 'start', 'INFO', `Job started · ${job.target} target · ${job.queries.length} expanded queries · ${job.category} in ${job.location}`);
+    toasts = toast(toasts, 'info', `${job.id} started · ${job.queries.length} queries expanded`);
+  }
+
+  job = jobs.find((j) => j.status === 'Running');
+  if (job && st.engineOn) {
+    /* choose source */
+    const prog = job.sources.find((s) => s.status === 'Pending' || s.status === 'Running');
+    if (prog) {
+      prog.status = 'Running';
+      job.current_source = prog.name;
+      const health = sources.find((s) => s.key === prog.key);
+      const enabled = st.settings.enable[prog.key];
+      const wantSocial = job.filters.searchSocial;
+      const wantCrawl = job.filters.crawlWebsites;
+
+      if (!enabled) {
+        prog.status = 'Disabled'; prog.note = 'Disabled in settings (ENABLE_*=false)';
+        logs = mkLog(logs, job.id, prog.name, null, 'skip', 'INFO', 'Source disabled in settings — skipped');
+      } else if (prog.key === 'website' && !wantCrawl) {
+        prog.status = 'Skipped'; prog.note = 'Website crawling switched off for this job';
+        logs = mkLog(logs, job.id, prog.name, null, 'skip', 'INFO', 'crawl_websites=false — enrichment skipped');
+      } else if ((prog.key === 'facebook' || prog.key === 'instagram' || prog.key === 'linkedin') && !wantSocial) {
+        prog.status = 'Skipped'; prog.note = 'Social search switched off for this job';
+        logs = mkLog(logs, job.id, prog.name, null, 'skip', 'INFO', 'search_social=false — source skipped');
+      } else if (health?.status === 'Unavailable') {
+        prog.status = 'Unavailable'; prog.note = health.note; prog.blocked += 1;
+        logs = mkLog(logs, job.id, prog.name, null, 'skip', 'WARN', `${health.note} — continuing with other sources`);
+      } else if (health?.status === 'Rate Limited') {
+        prog.status = 'Pending'; // wait for cooldown, try other sources meanwhile
+        const otherPending = job.sources.some((s) => s.status === 'Pending' && s.key !== prog.key);
+        if (!otherPending) {
+          logs = mkLog(logs, job.id, prog.name, null, 'throttle', 'WARN', `Domain cooling down — engine idling ${Math.ceil(((health.cooldown_until ?? now) - now) / 1000)}s`);
         }
-        if (dupInFresh) {
-          fresh[fresh.indexOf(dupInFresh)] = mergeLead(dupInFresh, fin);
-          continue;
-        }
-        const activeMatch = (l: Lead) => campaigns.some((c) => c.status === 'Active' && c.category === l.category && c.location === l.city);
-        const { lead: autoLead, events } = applyCreationRules(fin, rules, st.users, activeMatch);
-        fresh.push(autoLead);
-        activities = [...activities,
-          act(autoLead.id, 'created', `Lead created from ${autoLead.source} · query "${q}"`, 'Engine'),
-          act(autoLead.id, 'scored', `Validated: ${autoLead.verification_status} · Score: ${autoLead.lead_score} (${autoLead.lead_quality})`, 'Engine'),
-        ];
-        for (const ev of events) {
-          if (ev.type === 'alert') notifications = notify(notifications, 'hot', ev.text);
-          if (ev.type === 'enroll') {
-            campaigns = campaigns.map((c) => (c.status === 'Active' && c.category === autoLead.category && c.location === autoLead.city ? { ...c, enrolled: c.enrolled + 1 } : c));
+      } else if (prog.key === 'website') {
+        /* enrichment pass */
+        const pendingLeads = leads.filter((l) => l.enrichment_status === 'Pending').slice(0, 2);
+        if (pendingLeads.length === 0) {
+          prog.status = 'Done'; prog.note = 'All reachable websites enriched';
+          job.current_query = null;
+          logs = mkLog(logs, job.id, prog.name, null, 'enrich', 'INFO', `Enrichment pass complete · ${prog.found} contact datapoints extracted`);
+        } else {
+          for (const l of pendingLeads) {
+            const dom = normalizeUrl(l.website) ?? 'site.example';
+            const last = domainHeat[dom] ?? -99;
+            if (tickN - last < Math.max(1, Math.round(st.settings.minDomainDelay / (TICK_MS / 1000)))) continue;
+            domainHeat[dom] = tickN;
+            prog.requests += 1;
+            if (health) { health.requests += 1; health.last_http = 200; }
+            const res = simulateEnrichment(l, rng, st.settings.maxContactPages);
+            l.enrichment_status = res.status;
+            if (res.status === 'Blocked (robots)') {
+              prog.blocked += 1;
+              if (health) health.blocked += 1;
+              logs = mkLog(logs, job.id, prog.name, null, 'enrich', 'WARN', `robots.txt disallows crawling ${dom} — skipped politely`);
+              continue;
+            }
+            if (res.email) l.email = l.email ?? res.email;
+            if (res.phone) l.phone = l.phone ?? res.phone;
+            if (res.address) l.address = l.address ?? res.address;
+            if (res.facebook) l.facebook_url = l.facebook_url ?? res.facebook;
+            if (res.instagram) l.instagram_url = l.instagram_url ?? res.instagram;
+            if (res.linkedin) l.linkedin_url = l.linkedin_url ?? res.linkedin;
+            if (res.other) l.other_social_urls = l.other_social_urls ?? res.other;
+            if (res.status === 'Enriched') l.website_verified = chance(rng, 0.8);
+            l.lead_score = scoreLead(l);
+            l.verification_status = verifyLead(l);
+            l.updated_at = isoNow();
+            const gained = [res.email, res.phone, res.facebook, res.instagram, res.linkedin].filter(Boolean).length;
+            prog.found += gained;
+            if (health) health.found += gained;
+            logs = mkLog(logs, job.id, prog.name, null, 'enrich', 'OK', `200 · crawled ${res.pagesCrawled}/${st.settings.maxContactPages} pages on ${dom} · +${gained} datapoints · score ${l.lead_score}`, 200, null, gained);
           }
-          activities = [...activities, act(autoLead.id, ev.type === 'alert' ? 'system' : ev.type === 'status' ? 'status' : ev.type === 'assign' ? 'assign' : 'system', ev.text, 'Rule Engine')];
         }
-        const r1 = rules.find((r) => r.id === 'rule-qualify');
-        if (r1 && fin.lead_score >= 80 && rules.find((r) => r.id === 'rule-qualify')!.enabled) {
-          rules = rules.map((r) => (r.id === 'rule-qualify' ? { ...r, fired: r.fired + 1 } : r));
+      } else if (prog.key === 'facebook' || prog.key === 'instagram' || prog.key === 'linkedin') {
+        /* public social pass — high block probability, fail gracefully */
+        const q = job.queries.shift();
+        if (!q) { prog.status = 'Done'; job.current_query = null; }
+        else {
+          job.current_query = q;
+          job.done_queries.push(q);
+          prog.requests += 1;
+          if (health) { health.requests += 1; }
+          const blockP = prog.key === 'linkedin' ? 0.55 : prog.key === 'instagram' ? 0.4 : 0.3;
+          if (chance(rng, blockP)) {
+            prog.status = 'Unavailable';
+            prog.blocked += 1;
+            prog.note = 'Login wall / CAPTCHA detected — skipped per compliance';
+            if (health) { health.status = 'Unavailable'; health.blocked += 1; health.last_http = 403; health.note = prog.note; }
+            logs = mkLog(logs, job.id, prog.name, q, 'scrape', 'WARN', '403 · access requires login/CAPTCHA — no bypass attempted, source marked unavailable', 403);
+            toasts = toast(toasts, 'warn', `${prog.name} blocked (login wall) — skipped, other sources continue`);
+          } else {
+            health!.last_http = 200;
+            const n = rint(rng, 0, 2);
+            for (let i = 0; i < n; i++) {
+              const area = q.split(' in ')[1]?.split(',')[0];
+              const raw = generateRecord(job.category, job.location, prog.key, rng, area, null);
+              const slugName = raw.business_name.toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 16);
+              if (prog.key === 'facebook') raw.facebook_url = `facebook.com/${slugName}`;
+              if (prog.key === 'instagram') raw.instagram_url = `instagram.com/${slugName}`;
+              if (prog.key === 'linkedin') raw.linkedin_url = `linkedin.com/company/${slugName}`;
+              raw.job_id = job.id;
+              job.raw_found += 1;
+              leads.push(finalizeLead(raw));
+            }
+            prog.found += n;
+            if (health) health.found += n;
+            logs = mkLog(logs, job.id, prog.name, q, 'scrape', 'OK', `200 · public page parsed · ${n} profile(s)`, 200, null, n);
+          }
+        }
+      } else {
+        /* maps & directories: query-based collection */
+        const q = job.queries.shift();
+        if (!q) { prog.status = 'Done'; prog.note = 'All queries processed'; job.current_query = null; }
+        else {
+          job.current_query = q;
+          const dom = prog.key === 'maps' ? 'maps.google.com' : pick(rng, ['justdial.com', 'indiamart.com', 'sulekha.com']);
+          const last = domainHeat[dom] ?? -99;
+          if (tickN - last < Math.max(1, Math.round(st.settings.minDomainDelay / (TICK_MS / 1000)))) {
+            job.queries.unshift(q);
+            prog.status = 'Pending';
+          } else {
+            domainHeat[dom] = tickN;
+            job.done_queries.push(q);
+            prog.requests += 1;
+            if (health) { health.requests += 1; }
+            const r429 = chance(rng, prog.key === 'maps' ? 0.12 : 0.1);
+            const r5xx = !r429 && chance(rng, 0.06);
+            if (r429 || r5xx) {
+              const code = r429 ? 429 : pick(rng, [500, 502, 503, 504]);
+              if (health) { health.last_http = code; }
+              if (r429) {
+                const cool = st.settings.domainCooldownSeconds / COMPRESSION;
+                if (health) { health.status = 'Rate Limited'; health.cooldown_until = now + cool * 1000; health.blocked += 1; }
+                logs = mkLog(logs, job.id, prog.name, q, 'scrape', 'WARN', `429 Too Many Requests on ${dom} — Retry-After respected, domain cooled ${st.settings.domainCooldownSeconds}s`, 429, null, 0);
+                toasts = toast(toasts, 'warn', `429 on ${dom} — cooled down ${st.settings.domainCooldownSeconds}s, continuing elsewhere`);
+              } else {
+                logs = mkLog(logs, job.id, prog.name, q, 'scrape', 'WARN', `${code} from ${dom} — queued for retry with exponential backoff`, code);
+              }
+              retry = [...retry, {
+                id: uid('rt'), job_id: job.id, domain: dom, source: prog.name, query: q,
+                retry_count: 0,
+                next_retry_at: new Date(now + (st.settings.minRetryDelay / COMPRESSION) * 1000).toISOString(),
+                last_http_status: code, last_error: r429 ? 'Too Many Requests — Retry-After honored' : 'Temporary server error',
+                status: 'Waiting',
+              }];
+              prog.blocked += 1;
+            } else {
+              if (health) health.last_http = 200;
+              const area = q.split(' in ')[1]?.split(',')[0];
+              const batch = rint(rng, prog.key === 'maps' ? 6 : 4, prog.key === 'maps' ? 13 : 8);
+              let added = 0, dupes = 0;
+              for (let i = 0; i < batch; i++) {
+                job.raw_found += 1;
+                const dupeSeed = chance(rng, 0.12) && leads.length > 0 ? leads[rint(rng, 0, leads.length - 1)] : null;
+                let raw = generateRecord(job.category, job.location, prog.key, rng, area, dupeSeed);
+                raw.job_id = job.id;
+                raw = finalizeLead(raw);
+                const f = job.filters;
+                const passes =
+                  (!f.requirePhone || raw.phone) && (!f.requireEmail || raw.email) && (!f.requireWebsite || raw.website) &&
+                  (f.minRating <= 0 || (raw.rating !== null && raw.rating >= f.minRating)) &&
+                  (f.minReviews <= 0 || (raw.review_count !== null && raw.review_count >= f.minReviews));
+                if (!passes) continue;
+                raw.enrichment_status = raw.website && f.crawlWebsites ? 'Pending' : 'Not Needed';
+                const dup = f.removeDuplicates ? findDuplicate(leads, raw) : undefined;
+                if (dup) {
+                  Object.assign(dup, mergeLead(dup, raw));
+                  job.duplicates_removed += 1;
+                  dupes += 1;
+                } else {
+                  leads.push(raw);
+                  added += 1;
+                }
+              }
+              prog.found += added;
+              if (health) health.found += added;
+              logs = mkLog(logs, job.id, prog.name, q, 'scrape', 'OK', `200 · ${batch} listings parsed · ${added} unique stored · ${dupes} duplicates merged`, 200, null, added);
+            }
+          }
         }
       }
-      if (fresh.length) { leads = [...fresh, ...leads]; set(); }
-      job.raw += addedRaw;
-      job.unique += fresh.length;
-      job.verified += fresh.filter((l) => l.verification_status === 'Verified' || l.verification_status === 'Partially Verified').length;
-      job.emails += fresh.filter((l) => l.email).length;
-      job.phones += fresh.filter((l) => l.phone).length;
-      logs = log(logs, 'JOB', 'scraper', `${job.id} · "${q}" → ${addedRaw} raw · ${fresh.length} new unique (total ${job.unique}/${job.target})`);
-      if (job.unique >= job.target) {
-        job.status = 'Completed'; job.completed_at = nowIso; job.current_query = null;
-        logs = log(logs, 'JOB', 'scraper', `${job.id} target reached (${job.unique}/${job.target}) — job completed`);
-        notifications = notify(notifications, 'system', `Lead generation ${job.id} completed · ${job.unique} unique leads`);
-      }
-      set();
     }
-    jobs = jobs.map((j) => (j.id === job.id ? job : j));
+
+    /* completion & target checks */
+    const updated = recount(leads, jobs.find((j) => j.id === job!.id)!);
+    Object.assign(job, updated);
+    const allDone = job.sources.every((s) => ['Done', 'Unavailable', 'Disabled', 'Skipped'].includes(s.status));
+    const queriesLeft = job.queries.length > 0;
+    const activeSource = job.sources.find((s) => s.status === 'Running' || s.status === 'Pending');
+    if (updated.unique_found >= updated.target) {
+      job.status = 'Completed'; job.completed_at = isoNow(); job.current_query = null; job.current_source = null;
+      logs = mkLog(logs, job.id, 'orchestrator', null, 'complete', 'INFO', `Target reached · ${updated.unique_found}/${updated.target} unique verified leads · duplicates removed: ${updated.duplicates_removed}`);
+      toasts = toast(toasts, 'success', `${job.id} completed · ${updated.unique_found} unique leads (target ${updated.target})`);
+    } else if (allDone || !activeSource || !queriesLeft) {
+      job.status = 'Partial'; job.completed_at = isoNow(); job.current_query = null; job.current_source = null;
+      job.last_error = `Queries exhausted — stopped honestly at ${updated.unique_found}/${updated.target}. No leads fabricated.`;
+      logs = mkLog(logs, job.id, 'orchestrator', null, 'complete', 'WARN', `Partial · ${updated.unique_found}/${updated.target} — search combinations exhausted, refusing to fabricate leads`);
+      toasts = toast(toasts, 'warn', `${job.id} finished partial · ${updated.unique_found}/${updated.target} (no fabrication)`);
+    }
   }
 
-  /* ---- 1b. enrichment job ---- */
-  const enJob = jobs.find((j) => j.type === 'Website Enrichment' && j.status === 'Running');
-  if (enJob) {
-    const job = { ...enJob };
-    const q = job.queue[0];
-    if (!q) {
-      job.status = 'Completed'; job.completed_at = nowIso;
-      logs = log(logs, 'JOB', 'enrich', `${job.id} completed · websites crawled & contacts enriched`);
-      set();
-    } else {
-      job.queue = job.queue.slice(1);
-      job.done_queries = [...job.done_queries, q];
-      job.current_query = q;
-      let enrichedCount = 0;
-      leads = leads.map((l) => {
-        if (l.category !== job.category || l.city !== job.location) return l;
-        if (l.email && l.description) return l;
-        if (chance(rng, 0.45)) {
-          const domain = normalizeUrl(l.website) ?? null;
-          const nl = { ...l };
-          if (!nl.email && domain) nl.email = `contact@${domain}`;
-          if (!nl.description) nl.description = 'Enriched via website crawl: business describes itself as a customer-focused local provider expanding online.';
-          if (!nl.facebook && chance(rng, 0.3)) nl.facebook = `facebook.com/${l.business_name.toLowerCase().replace(/[^a-z0-9]+/g, '')}`;
-          const fin = finalizeLead(nl, S.weights);
-          enrichedCount++;
-          return fin;
-        }
-        return l;
-      });
-      job.unique += enrichedCount;
-      job.emails += enrichedCount;
-      logs = log(logs, 'JOB', 'enrich', `${job.id} · crawled /contact & /about paths · ${enrichedCount} leads enriched`);
-      set();
-    }
-    jobs = jobs.map((j) => (j.id === job.id ? job : j));
-  }
-
-  /* ---- 2. campaign sending ---- */
-  for (const c of campaigns) {
-    if (c.status !== 'Active') continue;
-    const camp = { ...c };
-    const batch = clamp(Math.round(camp.daily_limit / 20), 1, 5);
-    const eligible = leads.filter((l) =>
-      l.category === camp.category && l.city === camp.location &&
-      l.lead_score >= camp.min_score && !l.do_not_contact &&
-      !camp.sent_lead_ids.includes(l.id) &&
-      l.messages_sent_count < S.maxMessagesPerLead &&
-      !TERMINAL.includes(l.crm_status) && l.crm_status !== 'Contacted' &&
-      (camp.channel === 'WhatsApp' ? validPhone(normalizePhone(l.phone)) : !!normalizeEmail(l.email))
-    ).slice(0, batch);
-    if (!eligible.length) continue;
-    for (const lead of eligible) {
-      const channel: Channel = camp.channel === 'Both' ? (normalizeEmail(lead.email) ? 'Email' : 'WhatsApp') : camp.channel;
-      const failed = chance(rng, 0.04);
-      const vars = { sender: S.sender, company: S.company, service: S.service };
-      const body = fillTemplate(camp.template, lead, vars);
-      const subject = channel === 'Email' ? fillTemplate(camp.subject || 'Quick idea for {{business_name}}', lead, vars) : '';
-      const msg: Message = {
-        id: uid('msg'), lead_id: lead.id, campaign_id: camp.id, channel,
-        subject, body: body.length > 220 ? body.slice(0, 220) + '…' : body,
-        status: failed ? 'Failed' : chance(rng, 0.85) ? 'Delivered' : 'Sent',
-        stage: 0, sent_at: nowIso, has_reply: false,
-      };
-      messages = [...messages, msg];
-      camp.sent += 1;
-      camp.enrolled += 1;
-      camp.sent_lead_ids = [...camp.sent_lead_ids, lead.id];
-      if (failed) {
-        camp.failed += 1;
-        logs = log(logs, 'WARN', 'campaign', `SMTP/provider error for ${lead.business_name} — queued for retry (backoff 1s/2s/4s)`);
-      }
-      const due = minutesFromNow(S.followupIntervalMin[0]);
-      followups = [...followups, { id: uid('fu'), lead_id: lead.id, campaign_id: camp.id, stage: 1, channel, due_at: due, status: 'Pending', note: null }];
-      leads = leads.map((l) => (l.id === lead.id ? {
-        ...l,
-        messages_sent_count: l.messages_sent_count + 1,
-        last_contacted_at: nowIso,
-        next_followup_at: due,
-        crm_status: l.crm_status === 'New' || l.crm_status === 'Qualified' ? 'Contacted' : l.crm_status,
-        updated_at: nowIso,
-      } : l));
-      activities = [...activities, act(lead.id, 'message', `${channel} sent (stage 1) · ${camp.name}`, 'Campaign Engine')];
-    }
-    logs = log(logs, 'INFO', 'campaign', `${camp.name} · ${eligible.length} messages sent (limit ${camp.daily_limit}/day)`);
-    campaigns = campaigns.map((x) => (x.id === camp.id ? camp : x));
-    set();
-  }
-
-  /* ---- 3. follow-up scheduler ---- */
-  const ruleFU = rules.find((r) => r.id === 'rule-followup')?.enabled ?? true;
-  const dueList = followups.filter((f) => f.status === 'Pending' && new Date(f.due_at).getTime() <= nowMs);
-  for (const f of dueList) {
-    const lead = leads.find((l) => l.id === f.lead_id);
-    if (!lead) { followups = followups.map((x) => (x.id === f.id ? { ...x, status: 'Cancelled' as const, note: 'Lead missing' } : x)); continue; }
-    const hasReply = replies.some((r) => r.lead_id === lead.id);
-    if (lead.do_not_contact || hasReply || TERMINAL.includes(lead.crm_status)) {
-      followups = followups.map((x) => (x.id === f.id ? { ...x, status: 'Cancelled' as const, note: 'Cancelled — reply received / terminal status' } : x));
-      leads = leads.map((l) => (l.id === lead.id ? { ...l, next_followup_at: null } : l));
-      set();
-      continue;
-    }
-    if (!ruleFU) continue;
-    if (lead.followup_count >= S.maxFollowups || lead.messages_sent_count >= S.maxMessagesPerLead) {
-      followups = followups.map((x) => (x.id === f.id ? { ...x, status: 'Cancelled' as const, note: 'Max follow-ups / contact limit reached' } : x));
-      leads = leads.map((l) => (l.id === lead.id ? { ...l, next_followup_at: null } : l));
-      logs = log(logs, 'INFO', 'compliance', `Contact limit reached for ${lead.business_name} (${lead.messages_sent_count}/${S.maxMessagesPerLead}) — follow-ups stopped`);
-      set();
-      continue;
-    }
-    const hasContact = f.channel === 'Email' ? !!normalizeEmail(lead.email) : validPhone(normalizePhone(lead.phone));
-    if (!hasContact) {
-      followups = followups.map((x) => (x.id === f.id ? { ...x, status: 'Cancelled' as const, note: `No ${f.channel} contact available` } : x));
-      set();
-      continue;
-    }
-    const tpl = FOLLOWUP_TEMPLATES[Math.min(f.stage - 1, FOLLOWUP_TEMPLATES.length - 1)];
-    const vars = { sender: S.sender, company: S.company, service: S.service };
-    const body = fillTemplate(tpl, lead, vars);
-    const msg: Message = {
-      id: uid('msg'), lead_id: lead.id, campaign_id: f.campaign_id, channel: f.channel,
-      subject: f.channel === 'Email' ? `Following up — ${lead.business_name}` : '',
-      body: body.length > 220 ? body.slice(0, 220) + '…' : body,
-      status: 'Sent', stage: f.stage, sent_at: nowIso, has_reply: false,
-    };
-    messages = [...messages, msg];
-    followups = followups.map((x) => (x.id === f.id ? { ...x, status: 'Done' as const, note: `Follow-up ${f.stage} sent automatically` } : x));
-    const nextStage = f.stage + 1;
-    let nextDue: string | null = null;
-    if (nextStage <= S.maxFollowups) {
-      nextDue = minutesFromNow(S.followupIntervalMin[Math.min(nextStage - 1, 2)]);
-      followups = [...followups, { id: uid('fu'), lead_id: lead.id, campaign_id: f.campaign_id, stage: nextStage, channel: f.channel, due_at: nextDue, status: 'Pending' as const, note: null }];
-    }
-    leads = leads.map((l) => (l.id === lead.id ? {
-      ...l, messages_sent_count: l.messages_sent_count + 1, followup_count: f.stage,
-      last_contacted_at: nowIso, next_followup_at: nextDue,
-      crm_status: l.crm_status === 'Contacted' ? 'Follow-up' : l.crm_status, updated_at: nowIso,
-    } : l));
-    campaigns = campaigns.map((c) => (c.id === f.campaign_id ? { ...c, sent: c.sent + 1 } : c));
-    activities = [...activities, act(lead.id, 'followup', `Follow-up ${f.stage}/${S.maxFollowups} sent via ${f.channel}`, 'Scheduler')];
-    logs = log(logs, 'INFO', 'followup', `Follow-up stage ${f.stage} → ${lead.business_name} (${f.channel})`);
-    set();
-  }
-
-  /* ---- 4. simulated incoming replies ---- */
-  const ruleReply = rules.find((r) => r.id === 'rule-reply')?.enabled ?? true;
-  let newReplyThisTick = 0;
-  const replyCandidates = messages.filter((m) => m.status !== 'Failed' && !m.has_reply);
-  for (const m of replyCandidates) {
-    if (newReplyThisTick >= 1) break;
-    if (!chance(rng, 0.002)) continue;
-    const lead = leads.find((l) => l.id === m.lead_id);
-    if (!lead || lead.do_not_contact || TERMINAL.includes(lead.crm_status)) continue;
-    const text = REPLY_POOL[rint(rng, 0, REPLY_POOL.length - 1)];
-    const cls = classifyReply(text);
-    newReplyThisTick++;
-    messages = messages.map((x) => (x.id === m.id ? { ...x, has_reply: true } : x));
-    campaigns = campaigns.map((c) => (c.id === m.campaign_id ? { ...c, replies: c.replies + 1 } : c));
-    const reply: Reply = {
-      id: uid('rep'), message_id: m.id, lead_id: lead.id, campaign_id: m.campaign_id,
-      sender: lead.email ?? lead.phone ?? lead.business_name,
-      text, received_at: nowIso, intent: cls.intent, confidence: cls.confidence,
-      action: cls.action, processed: false, auto: false,
-    };
-    let nextSt: AppState = { ...st, leads, messages, replies: [reply, ...replies], followups, tasks, campaigns, logs, notifications, rules, activities };
-    const willAuto = ruleReply || cls.intent === 'Unsubscribe';
-    if (willAuto) {
-      const res = applyReplyEffects(nextSt, reply, true);
-      nextSt = res.state;
-      replies = [
-        { ...reply, processed: true, auto: cls.intent !== 'Unsubscribe' ? ruleReply : true },
-        ...nextSt.replies.filter((r) => r.id !== reply.id),
-      ];
-    } else {
-      replies = [reply, ...nextSt.replies];
-    }
-    leads = nextSt.leads; followups = nextSt.followups; tasks = nextSt.tasks;
-    campaigns = nextSt.campaigns; logs = log(nextSt.logs, 'EVENT', 'reply', `Reply from ${lead.business_name} classified: ${cls.intent} (${Math.round(cls.confidence * 100)}%)`);
-    notifications = nextSt.notifications; rules = nextSt.rules; activities = nextSt.activities;
-    activities = [...activities, act(lead.id, 'reply', `Reply received · intent ${cls.intent} (${Math.round(cls.confidence * 100)}%)`, 'Reply Engine')];
-    set();
-  }
-
-  if (!touched) return st;
-  return { ...st, leads, activities, messages, replies, followups, tasks, campaigns, jobs, logs, notifications, rules };
+  /* cap retry list & persist-friendly return */
+  retry = retry.slice(-60);
+  return { ...st, tick: tickN, leads, jobs, logs, toasts, sources, retry, domainHeat };
 };
 
-/* ================= reducer ================= */
+/* ---------------- reducer ---------------- */
 
 const reducer = (st: AppState, a: Action): AppState => {
-  const me = st.users.find((u) => u.id === st.currentUserId) as User;
   switch (a.type) {
-    case 'TICK':
-      return runTick(st);
-
+    case 'TICK': return tick(st);
     case 'START_JOB': {
-      const queue = expandQueries(a.category, a.location);
-      const job = {
+      const job: Job = {
         id: `JOB-${1044 + st.jobs.length}`,
-        type: 'Lead Scrape' as const, category: a.category, location: a.location, target: a.target,
-        filters: a.filters, status: 'Queued' as const, raw: 0, unique: 0, verified: 0, emails: 0, phones: 0,
-        queue, done_queries: [], current_query: null,
-        created_at: isoNow(), started_at: null, completed_at: null, error: null,
-      };
-      return {
-        ...st,
-        jobs: [job, ...st.jobs],
-        logs: log(st.logs, 'JOB', 'scraper', `${job.id} queued · ${a.category} · ${a.location} · target ${a.target} · ${queue.length} queries expanded`),
-        toasts: [...st.toasts, { id: uid('t'), tone: 'info', text: `Job ${job.id} queued — ${queue.length} search queries expanded` }],
-      };
-    }
-    case 'START_ENRICH': {
-      const queue = expandQueries(a.category, a.location).slice(0, 6);
-      const job = {
-        id: `JOB-${1044 + st.jobs.length}`,
-        type: 'Website Enrichment' as const, category: a.category, location: a.location, target: 40,
-        filters: { hasPhone: false, hasEmail: false, hasWebsite: false, minRating: 0, minReviews: 0, crawlWebsites: true, verifyContacts: true },
-        status: 'Queued' as const, raw: 0, unique: 0, verified: 0, emails: 0, phones: 0,
-        queue, done_queries: [], current_query: null,
-        created_at: isoNow(), started_at: null, completed_at: null, error: null,
+        category: a.category, location: a.location, target: a.target, filters: a.filters,
+        status: 'Queued', raw_found: 0, unique_found: 0, duplicates_removed: 0,
+        phones_found: 0, emails_found: 0, websites_found: 0, social_profiles_found: 0,
+        verified_found: 0, excellent_found: 0, current_source: null, current_query: null,
+        progress: 0, queries: [], done_queries: [], sources: [], done_sources: [],
+        started_at: null, completed_at: null, last_error: null, created_at: isoNow(),
       };
       return {
         ...st, jobs: [job, ...st.jobs],
-        logs: log(st.logs, 'JOB', 'enrich', `${job.id} queued · website crawl for ${a.category} in ${a.location} (/, /contact, /about)`),
-        toasts: [...st.toasts, { id: uid('t'), tone: 'info', text: `Enrichment job ${job.id} queued` }],
+        logs: mkLog(st.logs, job.id, 'orchestrator', null, 'queue', 'INFO', `Job queued · ${a.category} · ${a.location} · target ${a.target}`),
+        toasts: toast(st.toasts, 'info', `${job.id} queued · expanding queries…`),
       };
     }
     case 'PAUSE_JOB':
       return {
         ...st,
         jobs: st.jobs.map((j) => (j.id === a.id && j.status === 'Running' ? { ...j, status: 'Paused' } : j)),
-        logs: log(st.logs, 'JOB', 'scraper', `${a.id} paused — collected data preserved`),
+        logs: mkLog(st.logs, a.id, 'orchestrator', null, 'pause', 'INFO', 'Job paused — collected data preserved for resume'),
       };
     case 'RESUME_JOB':
       return {
         ...st,
-        jobs: st.jobs.map((j) => (j.id === a.id && (j.status === 'Paused' || j.status === 'Stopped') ? { ...j, status: 'Queued' } : j)),
-        logs: log(st.logs, 'JOB', 'scraper', `${a.id} resumed`),
-        toasts: [...st.toasts, { id: uid('t'), tone: 'info', text: `${a.id} queued to resume` }],
+        jobs: st.jobs.map((j) => (j.id === a.id && (j.status === 'Paused' || j.status === 'Stopped') ? { ...j, status: 'Running', completed_at: null } : j)),
+        logs: mkLog(st.logs, a.id, 'orchestrator', null, 'resume', 'INFO', 'Job resumed — continuing from saved queries & sources'),
+        toasts: toast(st.toasts, 'info', `${a.id} resumed from checkpoint`),
       };
     case 'STOP_JOB':
       return {
         ...st,
         jobs: st.jobs.map((j) => (j.id === a.id && (j.status === 'Running' || j.status === 'Paused' || j.status === 'Queued') ? { ...j, status: 'Stopped', completed_at: isoNow(), current_query: null } : j)),
-        logs: log(st.logs, 'JOB', 'scraper', `${a.id} stopped by ${me.name} — data preserved, resumable`),
+        logs: mkLog(st.logs, a.id, 'orchestrator', null, 'stop', 'INFO', 'Job stopped by user — partial data kept'),
       };
-    case 'RETRY_JOB': {
-      const j = st.jobs.find((x) => x.id === a.id);
-      if (!j) return st;
-      const queue = j.queue.length ? j.queue : expandQueries(j.category, j.location).slice(0, 8);
+    case 'RETRY_FAILED': {
+      const nowIso = isoNow();
       return {
         ...st,
-        jobs: st.jobs.map((x) => (x.id === a.id ? { ...x, status: 'Queued', error: null, queue, completed_at: null } : x)),
-        logs: log(st.logs, 'JOB', 'retry', `${a.id} retried by ${me.name} — ${queue.length} queries in queue`),
-        toasts: [...st.toasts, { id: uid('t'), tone: 'info', text: `${a.id} queued for retry` }],
+        retry: st.retry.map((r) => (r.status === 'Dead' || r.status === 'Waiting' ? { ...r, status: 'Waiting', next_retry_at: nowIso, retry_count: 0 } : r)),
+        sources: st.sources.map((s) => (s.status === 'Unavailable' ? { ...s, status: 'Available', note: 'Manual retry — will stop again if blocked' } : s)),
+        logs: mkLog(st.logs, null, 'retry', null, 'retry-failed', 'INFO', 'Retry-failed triggered · queued items reset, unavailable sources re-armed'),
+        toasts: toast(st.toasts, 'info', 'Failed sources re-armed · retry queue reset'),
       };
     }
-
-    case 'SET_STATUS': {
-      const lead = st.leads.find((l) => l.id === a.leadId);
-      if (!lead) return st;
-      const terminal = TERMINAL.includes(a.status);
-      return {
-        ...st,
-        leads: st.leads.map((l) => (l.id === a.leadId ? { ...l, crm_status: a.status, next_followup_at: terminal ? null : l.next_followup_at, updated_at: isoNow() } : l)),
-        followups: terminal ? cancelPendingFor(st.followups, a.leadId, `Cancelled — status set to ${a.status}`) : st.followups,
-        activities: [...st.activities, act(a.leadId, 'status', `Status changed: ${lead.crm_status} → ${a.status}`, me.name)],
-        logs: log(st.logs, 'EVENT', 'crm', `${lead.business_name}: status → ${a.status} (by ${me.name})`),
-      };
-    }
-    case 'ASSIGN': {
-      const lead = st.leads.find((l) => l.id === a.leadId);
-      const target = st.users.find((u) => u.id === a.userId);
-      if (!lead) return st;
-      return {
-        ...st,
-        leads: st.leads.map((l) => (l.id === a.leadId ? { ...l, assigned_to: a.userId, updated_at: isoNow() } : l)),
-        activities: [...st.activities, act(a.leadId, 'assign', target ? `Assigned to ${target.name}` : 'Unassigned', me.name)],
-      };
-    }
-    case 'ADD_NOTE': {
-      return {
-        ...st,
-        notes: [{ id: uid('note'), lead_id: a.leadId, ts: isoNow(), text: a.text, user: me.name }, ...st.notes],
-        activities: [...st.activities, act(a.leadId, 'note', `Note added: ${a.text}`, me.name)],
-      };
-    }
-    case 'SCHEDULE_FOLLOWUP': {
-      const due = minutesFromNow(a.minutes);
-      const fu: FollowUp = { id: uid('fu'), lead_id: a.leadId, campaign_id: null, stage: 1, channel: a.channel, due_at: due, status: 'Pending', note: a.note };
-      return {
-        ...st,
-        followups: [fu, ...st.followups],
-        leads: st.leads.map((l) => (l.id === a.leadId ? { ...l, next_followup_at: due, updated_at: isoNow() } : l)),
-        activities: [...st.activities, act(a.leadId, 'followup', `Follow-up scheduled by ${me.name} (${a.channel})`, me.name)],
-        toasts: [...st.toasts, { id: uid('t'), tone: 'success', text: 'Follow-up scheduled' }],
-      };
-    }
-    case 'CANCEL_FOLLOWUP':
-      return {
-        ...st,
-        followups: st.followups.map((f) => (f.id === a.id ? { ...f, status: 'Cancelled', note: `Cancelled by ${me.name}` } : f)),
-        toasts: [...st.toasts, { id: uid('t'), tone: 'info', text: 'Follow-up cancelled' }],
-      };
-    case 'SEND_FOLLOWUP_NOW': {
-      const f = st.followups.find((x) => x.id === a.id);
-      const lead = f && st.leads.find((l) => l.id === f.lead_id);
-      if (!f || !lead || f.status !== 'Pending') return st;
-      const vars = { sender: st.settings.sender, company: st.settings.company, service: st.settings.service };
-      const body = fillTemplate(FOLLOWUP_TEMPLATES[Math.min(f.stage - 1, 2)], lead, vars);
-      const msg: Message = {
-        id: uid('msg'), lead_id: lead.id, campaign_id: f.campaign_id, channel: f.channel,
-        subject: f.channel === 'Email' ? `Following up — ${lead.business_name}` : '',
-        body: body.slice(0, 220), status: 'Sent', stage: f.stage, sent_at: isoNow(), has_reply: false,
-      };
-      const nextDue = f.stage < st.settings.maxFollowups ? minutesFromNow(st.settings.followupIntervalMin[Math.min(f.stage, 2)]) : null;
-      return {
-        ...st,
-        messages: [...st.messages, msg],
-        followups: [
-          ...st.followups.map((x) => (x.id === f.id ? { ...x, status: 'Done' as const, note: `Sent manually by ${me.name}` } : x)),
-          ...(nextDue ? [{ id: uid('fu'), lead_id: lead.id, campaign_id: f.campaign_id, stage: f.stage + 1, channel: f.channel, due_at: nextDue, status: 'Pending' as const, note: null }] : []),
-        ],
-        leads: st.leads.map((l) => (l.id === lead.id ? { ...l, messages_sent_count: l.messages_sent_count + 1, followup_count: f.stage, last_contacted_at: isoNow(), next_followup_at: nextDue, crm_status: l.crm_status === 'Contacted' ? 'Follow-up' : l.crm_status, updated_at: isoNow() } : l)),
-        activities: [...st.activities, act(lead.id, 'followup', `Follow-up ${f.stage} sent manually via ${f.channel}`, me.name)],
-        toasts: [...st.toasts, { id: uid('t'), tone: 'success', text: `Follow-up sent to ${lead.business_name}` }],
-      };
-    }
-    case 'SEND_MANUAL': {
-      const lead = st.leads.find((l) => l.id === a.leadId);
-      if (!lead) return st;
-      const msg: Message = {
-        id: uid('msg'), lead_id: lead.id, campaign_id: null, channel: a.channel,
-        subject: a.subject, body: a.body, status: 'Sent', stage: 0, sent_at: isoNow(), has_reply: false,
-      };
-      const due = minutesFromNow(st.settings.followupIntervalMin[0]);
-      return {
-        ...st,
-        messages: [...st.messages, msg],
-        followups: [...st.followups, { id: uid('fu'), lead_id: lead.id, campaign_id: null, stage: 1, channel: a.channel, due_at: due, status: 'Pending', note: null }],
-        leads: st.leads.map((l) => (l.id === lead.id ? { ...l, messages_sent_count: l.messages_sent_count + 1, last_contacted_at: isoNow(), next_followup_at: due, crm_status: l.crm_status === 'New' ? 'Contacted' : l.crm_status, updated_at: isoNow() } : l)),
-        activities: [...st.activities, act(lead.id, 'message', `${a.channel} sent manually by ${me.name}`, me.name)],
-        toasts: [...st.toasts, { id: uid('t'), tone: 'success', text: `${a.channel} sent to ${lead.business_name}` }],
-      };
-    }
-    case 'ADD_TASK': {
-      const t: Task = {
-        id: uid('t'), lead_id: a.leadId, title: a.title, description: null,
-        assigned_to: a.assignedTo, due_date: minutesFromNow(a.dueMin),
-        priority: a.priority, status: 'Open', created_at: isoNow(),
-      };
-      return {
-        ...st, tasks: [t, ...st.tasks],
-        activities: a.leadId ? [...st.activities, act(a.leadId, 'task', `Task created: ${a.title}`, me.name)] : st.activities,
-        toasts: [...st.toasts, { id: uid('t'), tone: 'success', text: 'Task created' }],
-      };
-    }
-    case 'COMPLETE_TASK':
-      return {
-        ...st,
-        tasks: st.tasks.map((t) => (t.id === a.id ? { ...t, status: 'Done' } : t)),
-        toasts: [...st.toasts, { id: uid('t'), tone: 'success', text: 'Task completed' }],
-      };
-
-    case 'CREATE_CAMPAIGN':
-      return {
-        ...st, campaigns: [a.campaign, ...st.campaigns],
-        logs: log(st.logs, 'EVENT', 'campaign', `Campaign created: ${a.campaign.name} (${a.campaign.channel} · min score ${a.campaign.min_score})`),
-        toasts: [...st.toasts, { id: uid('t'), tone: 'success', text: `Campaign "${a.campaign.name}" created` }],
-      };
-    case 'SET_CAMPAIGN_STATUS': {
-      const c = st.campaigns.find((x) => x.id === a.id);
-      return {
-        ...st,
-        campaigns: st.campaigns.map((x) => (x.id === a.id ? { ...x, status: a.status } : x)),
-        logs: log(st.logs, 'EVENT', 'campaign', `${a.id} ${c?.name ?? ''} → ${a.status} (by ${me.name})`),
-        toasts: [...st.toasts, { id: uid('t'), tone: a.status === 'Active' ? 'success' : 'info', text: `Campaign ${a.status.toLowerCase()}` }],
-      };
-    }
-    case 'TOGGLE_RULE': {
-      const r = st.rules.find((x) => x.id === a.id);
-      return {
-        ...st,
-        rules: st.rules.map((x) => (x.id === a.id ? { ...x, enabled: !x.enabled } : x)),
-        logs: log(st.logs, 'EVENT', 'automation', `Rule "${r?.name}" ${r?.enabled ? 'disabled' : 'enabled'} by ${me.name}`),
-        toasts: [...st.toasts, { id: uid('t'), tone: 'info', text: `Rule ${r?.enabled ? 'disabled' : 'enabled'}` }],
-      };
-    }
-    case 'APPLY_REPLY': {
-      const reply = st.replies.find((r) => r.id === a.replyId);
-      if (!reply || reply.processed) return st;
-      const { state, applied } = applyReplyEffects(st, reply, true);
-      return {
-        ...state,
-        replies: state.replies.map((r) => (r.id === a.replyId ? { ...r, processed: true, auto: false } : r)),
-        toasts: [...state.toasts, { id: uid('t'), tone: applied ? 'success' : 'info', text: applied ? 'Recommended action applied' : 'Reply reviewed' }],
-      };
-    }
-    case 'NOTIF_READ':
-      return {
-        ...st,
-        notifications: st.notifications.map((n) => (a.all || !n.read ? { ...n, read: true } : n)),
-      };
-    case 'SET_USER':
-      return { ...st, currentUserId: a.id };
+    case 'SET_ENGINE':
+      return { ...st, engineOn: a.on, logs: mkLog(st.logs, null, 'system', null, 'engine', 'INFO', a.on ? 'Engine resumed' : 'Engine paused by user') };
     case 'SET_SETTINGS':
-      return { ...st, settings: { ...st.settings, ...a.patch } };
-    case 'SET_WEIGHTS':
-      return { ...st, settings: { ...st.settings, weights: a.weights }, logs: log(st.logs, 'EVENT', 'scoring', 'Scoring weights updated — applies to newly processed leads') };
-    case 'RESET': {
-      const fresh = buildSeed();
-      return { ...fresh, currentUserId: st.currentUserId };
+      return { ...st, settings: { ...st.settings, ...a.patch }, logs: mkLog(st.logs, null, 'system', null, 'config', 'INFO', `Settings updated · ${Object.keys(a.patch).join(', ')}`) };
+    case 'TOGGLE_SOURCE': {
+      const on = !st.settings.enable[a.key];
+      return {
+        ...st,
+        settings: { ...st.settings, enable: { ...st.settings.enable, [a.key]: on } },
+        sources: st.sources.map((s) => (s.key === a.key ? { ...s, status: on ? 'Available' : 'Disabled', note: on ? 'Re-enabled' : 'Disabled in settings' } : s)),
+        logs: mkLog(st.logs, null, 'system', null, 'config', 'INFO', `${SOURCE_NAMES[a.key]} ${on ? 'enabled' : 'disabled'} (ENABLE_${a.key.toUpperCase()}=${on})`),
+      };
     }
+    case 'LOG_EXPORT':
+      return {
+        ...st,
+        exports: [{ id: uid('ex'), ts: isoNow(), kind: a.kind, filename: a.filename, rows: a.rows, note: a.note }, ...st.exports].slice(0, 30),
+        logs: mkLog(st.logs, null, 'export', null, 'export', 'INFO', `${a.kind} exported → ${a.filename} (${a.rows} rows)`),
+      };
+    case 'RESET':
+      return buildSeed();
     case 'TOAST':
-      return { ...st, toasts: [...st.toasts, { id: uid('t'), tone: a.tone, text: a.text }] };
+      return { ...st, toasts: toast(st.toasts, a.tone, a.text) };
     case 'DISMISS_TOAST':
       return { ...st, toasts: st.toasts.filter((t) => t.id !== a.id) };
     default:
@@ -622,53 +513,40 @@ const reducer = (st: AppState, a: Action): AppState => {
   }
 };
 
-/* ================= provider ================= */
+/* ---------------- context ---------------- */
+
+const Ctx = createContext<{ state: AppState; dispatch: Dispatch<Action> } | null>(null);
 
 const load = (): AppState => {
   try {
-    const raw = localStorage.getItem(KEY);
+    const raw = localStorage.getItem(LS_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as AppState;
-      if (parsed && Array.isArray(parsed.leads) && parsed.seededAt) return { ...parsed, toasts: [] };
+      if (parsed && Array.isArray(parsed.leads) && parsed.settings) {
+        return { ...parsed, toasts: [], jobs: parsed.jobs.map((j) => (j.status === 'Running' || j.status === 'Queued' ? { ...j, status: 'Paused' } : j)) };
+      }
     }
-  } catch { /* fall through to seed */ }
+  } catch { /* corrupted storage → reseed */ }
   return buildSeed();
 };
 
-interface Ctx {
-  state: AppState;
-  dispatch: React.Dispatch<Action>;
-  toast: (tone: Toast['tone'], text: string) => void;
-}
-
-const StoreCtx = createContext<Ctx | null>(null);
-
-export const StoreProvider = ({ children }: { children: ReactNode }) => {
+export function StoreProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(reducer, undefined, load);
-
   useEffect(() => {
-    const t = setInterval(() => dispatch({ type: 'TICK' }), 1500);
+    const t = setInterval(() => dispatch({ type: 'TICK' }), TICK_MS);
     return () => clearInterval(t);
   }, []);
-
   useEffect(() => {
-    try { localStorage.setItem(KEY, JSON.stringify({ ...state, toasts: [] })); } catch { /* storage full — ignore */ }
+    const h = setTimeout(() => {
+      try { localStorage.setItem(LS_KEY, JSON.stringify({ ...state, toasts: [] })); } catch { /* quota */ }
+    }, 400);
+    return () => clearTimeout(h);
   }, [state]);
+  return <Ctx.Provider value={{ state, dispatch }}>{children}</Ctx.Provider>;
+}
 
-  const toast = (tone: Toast['tone'], text: string) => dispatch({ type: 'TOAST', tone, text });
-
-  return <StoreCtx.Provider value={{ state, dispatch, toast }}>{children}</StoreCtx.Provider>;
-};
-
-export const useStore = (): Ctx => {
-  const ctx = useContext(StoreCtx);
-  if (!ctx) throw new Error('useStore outside provider');
-  return ctx;
-};
-
-export const useMe = (): User => {
-  const { state } = useStore();
-  return state.users.find((u) => u.id === state.currentUserId) ?? state.users[0];
-};
-
-export const useIsAdmin = (): boolean => useMe().role === 'Admin';
+export function useStore() {
+  const c = useContext(Ctx);
+  if (!c) throw new Error('useStore outside provider');
+  return c;
+}
