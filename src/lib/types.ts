@@ -1,27 +1,13 @@
-export type CrmStatus =
-  | 'New' | 'Qualified' | 'Contacted' | 'Follow-up' | 'Interested'
-  | 'Meeting Scheduled' | 'Proposal Sent' | 'Negotiation' | 'Won' | 'Lost'
-  | 'Not Interested' | 'Invalid';
-
-export type Quality = 'Hot' | 'High' | 'Medium' | 'Low';
 export type Verification = 'Verified' | 'Partially Verified' | 'Unverified' | 'Invalid';
-export type Channel = 'Email' | 'WhatsApp';
-export type CampaignStatus = 'Draft' | 'Active' | 'Paused' | 'Completed' | 'Stopped';
-export type JobStatus = 'Queued' | 'Running' | 'Paused' | 'Completed' | 'Stopped' | 'Failed';
-export type Intent =
-  | 'Interested' | 'Not Interested' | 'Need More Info' | 'Call Me' | 'Meeting Request'
-  | 'Already Have Provider' | 'Wrong Contact' | 'Out of Office' | 'Unsubscribe' | 'Unknown';
-
-export interface User {
-  id: string;
-  name: string;
-  role: 'Admin' | 'Sales';
-  email: string;
-  color: string;
-}
+export type EnrichmentStatus = 'Not Needed' | 'Pending' | 'Enriched' | 'No Contact Page' | 'Blocked (robots)' | 'Failed';
+export type ScoreBand = 'Excellent' | 'Good' | 'Medium' | 'Incomplete';
+export type SourceKey = 'maps' | 'directories' | 'facebook' | 'instagram' | 'linkedin' | 'website';
+export type SourceHealth = 'Available' | 'Rate Limited' | 'Unavailable' | 'Disabled';
+export type JobStatus = 'Queued' | 'Running' | 'Paused' | 'Completed' | 'Partial' | 'Failed' | 'Stopped';
 
 export interface Lead {
   id: string;
+  job_id: string | null;
   business_name: string;
   category: string;
   phone: string | null;
@@ -30,256 +16,168 @@ export interface Lead {
   address: string | null;
   city: string;
   state: string;
+  postal_code: string | null;
+  country: string;
   rating: number | null;
   review_count: number | null;
-  facebook: string | null;
-  instagram: string | null;
-  linkedin: string | null;
-  source: string;
+  google_maps_url: string | null;
+  facebook_url: string | null;
+  instagram_url: string | null;
+  linkedin_url: string | null;
+  other_social_urls: string | null;
+  source_name: string;
   source_url: string;
-  description: string | null;
   lead_score: number;
-  lead_quality: Quality;
   verification_status: Verification;
-  crm_status: CrmStatus;
-  assigned_to: string | null;
-  do_not_contact: boolean;
-  messages_sent_count: number;
-  followup_count: number;
-  last_contacted_at: string | null;
-  next_followup_at: string | null;
+  enrichment_status: EnrichmentStatus;
+  website_verified: boolean;
   created_at: string;
   updated_at: string;
 }
 
-export interface Activity {
-  id: string;
-  lead_id: string;
-  ts: string;
-  type: 'created' | 'scored' | 'enriched' | 'status' | 'message' | 'reply' | 'note' | 'assign' | 'followup' | 'task' | 'system';
-  text: string;
-  user: string | null;
-}
-
-export interface Note {
-  id: string;
-  lead_id: string;
-  ts: string;
-  text: string;
-  user: string;
-}
-
-export interface Message {
-  id: string;
-  lead_id: string;
-  campaign_id: string | null;
-  channel: Channel;
-  subject: string;
-  body: string;
-  status: 'Sent' | 'Delivered' | 'Failed';
-  stage: number;
-  sent_at: string;
-  has_reply: boolean;
-}
-
-export interface Reply {
-  id: string;
-  message_id: string;
-  lead_id: string;
-  campaign_id: string | null;
-  sender: string;
-  text: string;
-  received_at: string;
-  intent: Intent;
-  confidence: number;
-  action: string;
-  processed: boolean;
-  auto: boolean;
-}
-
-export interface FollowUp {
-  id: string;
-  lead_id: string;
-  campaign_id: string | null;
-  stage: number;
-  channel: Channel;
-  due_at: string;
-  status: 'Pending' | 'Done' | 'Cancelled';
-  note: string | null;
-}
-
-export interface Task {
-  id: string;
-  lead_id: string | null;
-  title: string;
-  description: string | null;
-  assigned_to: string;
-  due_date: string | null;
-  priority: 'High' | 'Medium' | 'Low';
-  status: 'Open' | 'Done';
-  created_at: string;
-}
-
-export interface Campaign {
-  id: string;
+export interface SourceProgress {
+  key: SourceKey;
   name: string;
-  category: string;
-  location: string;
-  min_score: number;
-  channel: 'Email' | 'WhatsApp' | 'Both';
-  template: string;
-  subject: string;
-  daily_limit: number;
-  status: CampaignStatus;
-  enrolled: number;
-  sent: number;
-  failed: number;
-  replies: number;
-  interested: number;
-  sent_lead_ids: string[];
-  start_date: string;
-  created_at: string;
-}
-
-export interface GenFilters {
-  hasPhone: boolean;
-  hasEmail: boolean;
-  hasWebsite: boolean;
-  minRating: number;
-  minReviews: number;
-  crawlWebsites: boolean;
-  verifyContacts: boolean;
+  status: 'Pending' | 'Running' | 'Done' | 'Unavailable' | 'Disabled' | 'Skipped';
+  requests: number;
+  found: number;
+  blocked: number;
+  note: string | null;
 }
 
 export interface Job {
   id: string;
-  type: 'Lead Scrape' | 'Website Enrichment' | 'Campaign Send' | 'Export';
   category: string;
   location: string;
   target: number;
   filters: GenFilters;
   status: JobStatus;
-  raw: number;
-  unique: number;
-  verified: number;
-  emails: number;
-  phones: number;
-  queue: string[];
-  done_queries: string[];
+  raw_found: number;
+  unique_found: number;
+  duplicates_removed: number;
+  phones_found: number;
+  emails_found: number;
+  websites_found: number;
+  social_profiles_found: number;
+  verified_found: number;
+  excellent_found: number;
+  current_source: string | null;
   current_query: string | null;
-  created_at: string;
+  progress: number;
+  queries: string[];
+  done_queries: string[];
+  sources: SourceProgress[];
+  done_sources: SourceKey[];
   started_at: string | null;
   completed_at: string | null;
-  error: string | null;
+  last_error: string | null;
+  created_at: string;
 }
 
-export interface AutomationRule {
+export interface GenFilters {
+  requirePhone: boolean;
+  requireEmail: boolean;
+  requireWebsite: boolean;
+  minRating: number;
+  minReviews: number;
+  crawlWebsites: boolean;
+  searchSocial: boolean;
+  removeDuplicates: boolean;
+  validateContacts: boolean;
+}
+
+export interface RetryItem {
   id: string;
-  name: string;
-  trigger: string;
-  condition: string;
-  actions: string;
-  enabled: boolean;
-  fired: number;
+  job_id: string | null;
+  domain: string;
+  source: string;
+  query: string | null;
+  retry_count: number;
+  next_retry_at: string;
+  last_http_status: number;
+  last_error: string;
+  status: 'Waiting' | 'Resolved' | 'Dead';
 }
 
 export interface LogEntry {
   id: string;
   ts: string;
-  level: 'INFO' | 'WARN' | 'ERROR' | 'EVENT' | 'JOB';
-  module: string;
+  job_id: string | null;
+  source: string;
+  query: string | null;
+  action: string;
+  status: 'OK' | 'INFO' | 'WARN' | 'ERROR';
+  http: number | null;
+  retry: number | null;
+  count: number | null;
   text: string;
 }
 
-export interface Notification {
+export interface SourceState {
+  key: SourceKey;
+  name: string;
+  kind: string;
+  status: SourceHealth;
+  cooldown_until: number | null;
+  requests: number;
+  found: number;
+  blocked: number;
+  last_http: number | null;
+  note: string;
+}
+
+export interface ExportRecord {
   id: string;
   ts: string;
-  kind: 'hot' | 'reply' | 'meeting' | 'alert' | 'system';
-  text: string;
-  read: boolean;
-}
-
-export interface ScoreWeights {
-  phone: number;
-  email: number;
-  website: number;
-  address: number;
-  category: number;
-  location: number;
-  rating: number;
-  reviews: number;
-  websiteVerified: number;
-  contactPage: number;
+  kind: 'CSV' | 'Excel';
+  filename: string;
+  rows: number;
+  note: string;
 }
 
 export interface Settings {
-  engineOn: boolean;
-  maxFollowups: number;
-  maxMessagesPerLead: number;
-  followupIntervalMin: [number, number, number];
-  emailsPerHour: number;
-  whatsappPerHour: number;
-  aiMode: 'Rule-based fallback' | 'OpenAI (not configured)' | 'Gemini (not configured)';
-  company: string;
-  sender: string;
-  service: string;
-  weights: ScoreWeights;
+  maxConcurrentRequests: number;
+  maxRequestsPerDomain: number;
+  minDomainDelay: number;
+  requestTimeout: number;
+  maxRetries: number;
+  domainCooldownSeconds: number;
+  minRetryDelay: number;
+  maxContactPages: number;
+  enable: Record<SourceKey, boolean>;
 }
 
-export interface AppState {
-  leads: Lead[];
-  activities: Activity[];
-  notes: Note[];
-  messages: Message[];
-  replies: Reply[];
-  followups: FollowUp[];
-  tasks: Task[];
-  campaigns: Campaign[];
-  jobs: Job[];
-  rules: AutomationRule[];
-  logs: LogEntry[];
-  notifications: Notification[];
-  users: User[];
-  currentUserId: string;
-  settings: Settings;
-  toasts: Toast[];
-  seededAt: string;
-}
+export interface Toast { id: string; tone: 'success' | 'info' | 'warn' | 'danger'; text: string }
 
-export interface Toast {
-  id: string;
-  tone: 'success' | 'info' | 'warn' | 'danger';
-  text: string;
-}
-
-export const CRM_STATUSES: CrmStatus[] = [
-  'New', 'Qualified', 'Contacted', 'Follow-up', 'Interested', 'Meeting Scheduled',
-  'Proposal Sent', 'Negotiation', 'Won', 'Lost', 'Not Interested', 'Invalid',
-];
-
-export const PIPELINE_COLUMNS: CrmStatus[] = [
-  'New', 'Qualified', 'Contacted', 'Follow-up', 'Interested',
-  'Meeting Scheduled', 'Proposal Sent', 'Negotiation', 'Won', 'Lost',
-];
-
-export const STATUS_TONE: Record<CrmStatus, string> = {
-  'New': 'blue', 'Qualified': 'cyan', 'Contacted': 'violet', 'Follow-up': 'amber',
-  'Interested': 'green', 'Meeting Scheduled': 'teal', 'Proposal Sent': 'indigo',
-  'Negotiation': 'orange', 'Won': 'green', 'Lost': 'red', 'Not Interested': 'slate', 'Invalid': 'slate',
-};
-
-export const QUALITY_TONE: Record<Quality, string> = {
-  Hot: 'red', High: 'amber', Medium: 'blue', Low: 'slate',
+export const BAND_TONE: Record<ScoreBand, string> = {
+  Excellent: 'green', Good: 'amber', Medium: 'cyan', Incomplete: 'slate',
 };
 
 export const VERIFY_TONE: Record<Verification, string> = {
-  'Verified': 'green', 'Partially Verified': 'amber', 'Unverified': 'slate', 'Invalid': 'red',
+  Verified: 'green', 'Partially Verified': 'amber', Unverified: 'slate', Invalid: 'red',
 };
 
-export const INTENT_TONE: Record<Intent, string> = {
-  'Interested': 'green', 'Call Me': 'teal', 'Meeting Request': 'cyan', 'Need More Info': 'blue',
-  'Out of Office': 'slate', 'Unknown': 'slate', 'Already Have Provider': 'orange',
-  'Wrong Contact': 'orange', 'Not Interested': 'red', 'Unsubscribe': 'red',
+export const JOB_TONE: Record<JobStatus, string> = {
+  Queued: 'slate', Running: 'amber', Paused: 'cyan', Completed: 'green',
+  Partial: 'orange', Failed: 'red', Stopped: 'violet',
 };
 
-export const SOURCES = ['Google Maps', 'Justdial', 'IndiaMART', 'Sulekha', 'Website Crawl', 'Search Engine'];
+export const HEALTH_TONE: Record<SourceHealth, string> = {
+  Available: 'green', 'Rate Limited': 'amber', Unavailable: 'red', Disabled: 'slate',
+};
+
+export const ENRICH_TONE: Record<EnrichmentStatus, string> = {
+  'Not Needed': 'slate', Pending: 'cyan', Enriched: 'green',
+  'No Contact Page': 'amber', 'Blocked (robots)': 'red', Failed: 'red',
+};
+
+export const SOURCE_ORDER: SourceKey[] = ['maps', 'directories', 'facebook', 'instagram', 'linkedin', 'website'];
+
+export const SOURCE_NAMES: Record<SourceKey, string> = {
+  maps: 'Google Maps',
+  directories: 'Business Directories',
+  facebook: 'Facebook Public',
+  instagram: 'Instagram Public',
+  linkedin: 'LinkedIn Public',
+  website: 'Website Crawler',
+};
